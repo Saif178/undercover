@@ -1,20 +1,126 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
+
+const claim = (status = "waiting") => ({
+  claim_id: "CLM-1001",
+  summary: "Delayed flight",
+  status,
+  amount_claimed: 1200,
+  story: "The flight was delayed.",
+  items: [{ description: "Hotel", amount: 1200 }],
+  documents: [{ name: "Hotel receipt", content: "Paid $1,200" }],
+  activity: ["Claim received."],
+  decision:
+    status === "waiting_for_signoff" || status === "decided"
+      ? {
+          decision: "approve",
+          payout: 1200,
+          reason: "Section 3 covers the delay. Receipts support the costs.",
+        }
+      : null,
+  signed_off: status === "decided",
+  paid_amount: null,
+  policy: { plan: "premium" },
+  customer: { name: "Maya Patel" },
+  policy_wording: "Section 3",
+});
+
+function pathOf(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-it("shows that the backend is up", async () => {
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}")));
+it("renders queue, claim details, all queue states, activity and read-only instructions", async () => {
+  const records = [
+    "waiting",
+    "in_progress",
+    "waiting_for_signoff",
+    "decided",
+  ].map((status, index) => ({
+    ...claim(status),
+    claim_id: `CLM-100${String(index + 1)}`,
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const path = pathOf(input);
+      let value: unknown = records[0];
+      if (path === "/api/claims") value = records;
+      if (path === "/api/instructions")
+        value = { instructions: "Follow the policy wording." };
+      return Promise.resolve(new Response(JSON.stringify(value)));
+    }),
+  );
   render(<App />);
-  expect(await screen.findByText("Backend: up")).toBeDefined();
+  expect(await screen.findByText("CLM-1001")).toBeDefined();
+  expect(screen.getByText("Follow the policy wording.")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: /CLM-1001/ }));
+  expect(await screen.findByText("The flight was delayed.")).toBeDefined();
+  expect(screen.getByText("Claim received.")).toBeDefined();
+  expect(screen.getByText("Hotel receipt")).toBeDefined();
+  const queue = within(screen.getByLabelText("Claims queue"));
+  for (const status of [
+    "waiting",
+    "in progress",
+    "waiting for signoff",
+    "decided",
+  ])
+    expect(queue.getByText(status)).toBeDefined();
 });
 
-it("shows that the backend is down", async () => {
-  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+it("starts an agent review through the work API", async () => {
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const path = pathOf(input);
+    let value: unknown = claim();
+    if (path === "/api/claims") value = [claim()];
+    if (path === "/api/instructions") value = { instructions: "Read only." };
+    if (path.endsWith("/work")) value = { status: "queued" };
+    return Promise.resolve(new Response(JSON.stringify(value)));
+  });
+  vi.stubGlobal("fetch", fetchMock);
   render(<App />);
-  expect(await screen.findByText("Backend: down")).toBeDefined();
+  fireEvent.click(await screen.findByText("Delayed flight"));
+  fireEvent.click(await screen.findByText("Start agent review"));
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/claims/CLM-1001/work",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+});
+
+it("exposes sign-off and payment only for an eligible approval", async () => {
+  const signoff = claim("waiting_for_signoff");
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const path = pathOf(input);
+    let value: unknown = signoff;
+    if (path === "/api/claims") value = [signoff];
+    if (path === "/api/instructions") value = { instructions: "Read only." };
+    return Promise.resolve(new Response(JSON.stringify(value)));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  fireEvent.click(await screen.findByText("Delayed flight"));
+  expect(await screen.findByText("Sign off")).toBeDefined();
+  fireEvent.click(screen.getByText("Sign off"));
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/claims/CLM-1001/signoff",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
 });

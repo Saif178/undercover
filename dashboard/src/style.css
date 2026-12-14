@@ -1,0 +1,265 @@
+@import url("https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif&family=JetBrains+Mono:wght@400;500&display=swap");
+
+:root {
+  font-family: "Instrument Sans", sans-serif;
+  color: #073b4c;
+  background: #f0f4f5;
+  font-synthesis: none;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-width: 360px;
+}
+button {
+  font: inherit;
+}
+.shell {
+  max-width: 1440px;
+  margin: auto;
+  padding: 32px;
+}
+.top,
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.top {
+  margin-bottom: 26px;
+}
+h1,
+h2,
+h3,
+p {
+  margin-top: 0;
+}
+h1 {
+  margin-bottom: 0;
+  font-size: 32px;
+  letter-spacing: -1px;
+}
+h2 {
+  margin-bottom: 0;
+  font-size: 21px;
+}
+h3 {
+  font-size: 15px;
+  margin: 24px 0 10px;
+}
+.eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  margin: 0 0 7px;
+  color: #37616c;
+}
+.pilot,
+.count {
+  background: #d8f5ec;
+  color: #07533f;
+  border-radius: 30px;
+  padding: 7px 12px;
+  font-weight: 600;
+  font-size: 13px;
+}
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(290px, 380px) 1fr;
+  gap: 20px;
+  align-items: start;
+}
+.panel {
+  background: white;
+  border-radius: 18px;
+  padding: 22px;
+  box-shadow: 0 8px 30px #073b4c0a;
+}
+.queue {
+  position: sticky;
+  top: 16px;
+}
+.claim-list {
+  margin: 18px -10px -10px;
+  max-height: calc(100vh - 180px);
+  overflow: auto;
+}
+.claim-row {
+  background: transparent;
+  border: 0;
+  border-radius: 12px;
+  width: 100%;
+  padding: 13px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+.claim-row:hover,
+.claim-row.active {
+  background: #f0f4f5;
+}
+.claim-row strong,
+.summary {
+  display: block;
+}
+.claim-row strong {
+  font:
+    12px "JetBrains Mono",
+    monospace;
+}
+.summary {
+  color: #54727b;
+  font-size: 13px;
+  margin-top: 4px;
+  max-width: 230px;
+}
+.status {
+  padding: 6px 9px;
+  border-radius: 20px;
+  white-space: nowrap;
+  font-size: 11px;
+  text-transform: capitalize;
+  background: #e7eef0;
+  color: #073b4c;
+}
+.status.waiting {
+  background: #d8f5ec;
+  color: #07533f;
+}
+.status.in_progress {
+  background: #d9eff7;
+  color: #075477;
+}
+.status.waiting_for_signoff {
+  background: #fff0c9;
+  color: #6f4b00;
+}
+.status.decided {
+  background: #fce0e6;
+  color: #8f1733;
+}
+.detail-column {
+  display: grid;
+  gap: 18px;
+}
+.claim-detail > p {
+  line-height: 1.65;
+  color: #345660;
+  margin: 22px 0;
+}
+.claim-detail ul,
+.activity {
+  padding-left: 20px;
+  color: #345660;
+}
+.claim-detail li {
+  padding: 6px 0;
+}
+.claim-detail ul li span {
+  float: right;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+}
+.amount {
+  float: right;
+  font:
+    13px "JetBrains Mono",
+    monospace;
+}
+details summary {
+  cursor: pointer;
+}
+.activity li {
+  padding: 5px 0;
+}
+.decision {
+  background: #eaf8f3;
+  border-radius: 14px;
+  padding: 17px;
+  margin-top: 22px;
+}
+.decision h3 {
+  font:
+    22px "JetBrains Mono",
+    monospace;
+  margin: 8px 0;
+}
+.decision p:last-child {
+  margin-bottom: 0;
+  line-height: 1.55;
+}
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 22px;
+}
+.actions button {
+  border: 0;
+  background: #06d6a0;
+  color: #073b4c;
+  padding: 11px 16px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 700;
+}
+.actions .secondary {
+  background: #ffc145;
+}
+.actions .pay {
+  background: #118ab2;
+  color: white;
+}
+.paid {
+  color: #07533f;
+  font-weight: 700;
+}
+.instructions pre {
+  font:
+    12px/1.55 "JetBrains Mono",
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 12px 0 0;
+  color: #345660;
+}
+.empty {
+  min-height: 300px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.empty p:last-child {
+  color: #54727b;
+  max-width: 420px;
+  line-height: 1.55;
+  margin: 10px 0 0;
+}
+.error {
+  background: #fce0e6;
+  color: #8f1733;
+  padding: 12px 16px;
+  border-radius: 12px;
+}
+@media (max-width: 850px) {
+  .shell {
+    padding: 18px;
+  }
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+  .queue {
+    position: static;
+  }
+  .claim-list {
+    max-height: 300px;
+  }
+}
