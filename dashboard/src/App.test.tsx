@@ -28,8 +28,30 @@ const claim = (status = "waiting") => ({
       : null,
   signed_off: status === "decided",
   paid_amount: null,
-  policy: { plan: "premium" },
-  customer: { name: "Maya Patel" },
+  policy: {
+    plan: "premium",
+    purchased_on: "2026-04-22",
+    travelers: ["Maya Patel"],
+    add_ons: [],
+    trip: {
+      destination: "Rome, Italy",
+      departs_on: "2026-06-10",
+      returns_on: "2026-06-18",
+      trip_cost: 3100,
+    },
+  },
+  customer: {
+    name: "Maya Patel",
+    previous_claims: [
+      {
+        claim_id: "CLM-0412",
+        filed_on: "2024-08-19",
+        summary: "Checked bag arrived late",
+        outcome: "approved",
+        amount_paid: 140,
+      },
+    ],
+  },
   policy_wording: "Section 3",
 });
 
@@ -72,6 +94,9 @@ it("renders queue, claim details, all queue states, activity and read-only instr
   expect(await screen.findByText("The flight was delayed.")).toBeDefined();
   expect(screen.getByText("Claim received.")).toBeDefined();
   expect(screen.getByText("Hotel receipt")).toBeDefined();
+  expect(screen.getByText("Customer claim history")).toBeDefined();
+  expect(screen.getByText("CLM-0412 · Checked bag arrived late")).toBeDefined();
+  expect(screen.getByText("Read policy wording")).toBeDefined();
   const queue = within(screen.getByLabelText("Claims queue"));
   for (const status of [
     "waiting",

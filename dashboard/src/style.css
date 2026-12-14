@@ -176,6 +176,21 @@ h3 {
 details summary {
   cursor: pointer;
 }
+.wording {
+  margin-top: 18px;
+  border-radius: 12px;
+  background: #f0f4f5;
+  padding: 14px;
+}
+.wording pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    12px/1.6 "Instrument Sans",
+    sans-serif;
+  color: #345660;
+  margin: 12px 0 0;
+}
 .activity li {
   padding: 5px 0;
 }

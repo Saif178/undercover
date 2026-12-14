@@ -12,8 +12,28 @@ interface E2EClaim {
   decision: { decision: string; payout: number; reason: string } | null;
   signed_off: boolean;
   paid_amount: number | null;
-  policy: { plan: string };
-  customer: { name: string };
+  policy: {
+    plan: string;
+    purchased_on: string;
+    add_ons: string[];
+    travelers: string[];
+    trip: {
+      destination: string;
+      departs_on: string;
+      returns_on: string;
+      trip_cost: number;
+    };
+  };
+  customer: {
+    name: string;
+    previous_claims: {
+      claim_id: string;
+      filed_on: string;
+      summary: string;
+      outcome: string;
+      amount_paid: number;
+    }[];
+  };
   policy_wording: string;
 }
 
@@ -32,8 +52,30 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     decision: null,
     signed_off: false,
     paid_amount: null,
-    policy: { plan: "premium" },
-    customer: { name: "Maya Patel" },
+    policy: {
+      plan: "premium",
+      purchased_on: "2026-04-22",
+      add_ons: [],
+      travelers: ["Maya Patel"],
+      trip: {
+        destination: "Rome, Italy",
+        departs_on: "2026-06-10",
+        returns_on: "2026-06-18",
+        trip_cost: 3100,
+      },
+    },
+    customer: {
+      name: "Maya Patel",
+      previous_claims: [
+        {
+          claim_id: "CLM-0412",
+          filed_on: "2024-08-19",
+          summary: "Checked bag arrived late",
+          outcome: "approved",
+          amount_paid: 140,
+        },
+      ],
+    },
     policy_wording: "Policy wording section 3",
   };
   await page.route("**/api/**", async (route) => {
@@ -80,6 +122,12 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   await expect(
     page.getByText("My flight home was delayed overnight."),
   ).toBeVisible();
+  await expect(
+    page.getByText("CLM-0412 · Checked bag arrived late"),
+  ).toBeVisible();
+  await expect(page.getByText("Trip: Rome, Italy")).toBeVisible();
+  await page.getByText("Read policy wording").click();
+  await expect(page.getByText("Policy wording section 3")).toBeVisible();
   await page.getByRole("button", { name: "Start agent review" }).click();
   await expect(
     page.getByText("Reviewed policy section 3 and receipts."),
