@@ -60,7 +60,12 @@ def record_decision(claim_id: str, decision: str, payout: float, reason: str) ->
             f"/api/claims/{claim_id}/decision",
             json={"decision": decision, "payout": payout, "reason": reason},
         )
-    response.raise_for_status()
+    if response.is_error:
+        return (
+            f"Decision rejected with HTTP {response.status_code}: {response.text}. "
+            "Correct the decision to satisfy the backend validation details and "
+            "call record_decision again."
+        )
     return "Decision recorded."
 
 
