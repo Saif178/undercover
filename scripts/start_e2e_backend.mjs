@@ -1,0 +1,27 @@
+import { spawn } from "node:child_process";
+
+const child = spawn(
+  "uv",
+  [
+    "run",
+    "-m",
+    "uvicorn",
+    "backend.main:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8000",
+  ],
+  {
+    env: {
+      ...process.env,
+      UNDERCOVER_AGENT: "http://127.0.0.1:8003",
+    },
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  },
+);
+
+child.on("exit", (code) => process.exit(code ?? 0));
+process.on("SIGINT", () => child.kill("SIGINT"));
+process.on("SIGTERM", () => child.kill("SIGTERM"));

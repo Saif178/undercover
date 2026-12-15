@@ -1,6 +1,6 @@
 # Process
 
-`uv sync` and `npm install` at the repo root install everything, including a git pre-commit hook. `npm run dev` starts the backend and the dashboard.
+`uv sync` and `npm install` at the repo root install everything, including a git pre-commit hook. `npm run dev` starts the backend, dashboard and agent service. The backend and agent service load `.env` from their entry points. `npm run e2e` uses a local agent stand-in on port 8003.
 
 `npm run check` runs every check:
 

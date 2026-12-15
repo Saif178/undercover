@@ -1,22 +1,24 @@
 """The UnderCover claims API."""
 
 import json
+import os
 import re
-import sqlite3
 import threading
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent.main import CLAIM_PROMPT, QUEUE_PROMPT
-from agent.main import run as run_claim_agent
+from backend.database import create_database
+from backend.payout import Benefit, Line, work_out_payout
 
 ROOT = Path(__file__).resolve().parent.parent
-DB = sqlite3.connect(":memory:", check_same_thread=False)
-DB.row_factory = sqlite3.Row
+DB = create_database()
 DB_LOCK = threading.RLock()
 CLAIM_LOCK = threading.RLock()
 CLAIMS: dict[str, dict] = {}
@@ -31,8 +33,8 @@ MIN_REASON_SENTENCES = 2
 MAX_REASON_SENTENCES = 3
 
 
-def seed() -> None:
-    """Load operational seed data into the pilot database."""
+def seed(reset: bool = True) -> None:
+    """Load operational data and optionally reset the claim queue and runs."""
     for name, target in (
         ("claims", CLAIMS),
         ("policies", POLICIES),
@@ -56,26 +58,35 @@ def seed() -> None:
     )
     WORDING[0] = (ROOT / "data" / "policy_wording.md").read_text(encoding="utf-8")
     MANUAL[0] = (ROOT / "data" / "claims_manual.md").read_text(encoding="utf-8")
-    RUNS.clear()
     DB.execute(
         "CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
     )
     DB.execute(
-        "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
     )
-    DB.execute("DELETE FROM claims")
-    DB.execute("DELETE FROM runs")
+    if reset:
+        RUNS.clear()
+        DB.execute("DELETE FROM claims")
+        DB.execute("DELETE FROM runs")
     for claim in CLAIMS.values():
-        claim.update(
-            status="waiting",
-            decision=None,
-            activity=["Claim received and ready for review."],
-            signed_off=False,
-            paid_amount=None,
-            attempts=0,
-        )
+        existing = DB.execute(
+            "SELECT payload FROM claims WHERE id = ?", (claim["claim_id"],)
+        ).fetchone()
+        if existing is not None:
+            continue
+        seeded_claim = {
+            **claim,
+            "status": "waiting",
+            "decision": None,
+            "activity": ["Claim received and ready for review."],
+            "signed_off": False,
+            "paid_amount": None,
+            "attempts": 0,
+        }
         DB.execute(
-            "INSERT INTO claims VALUES (?, ?)", (claim["claim_id"], json.dumps(claim))
+            "INSERT INTO claims VALUES (?, ?)",
+            (claim["claim_id"], json.dumps(seeded_claim)),
         )
     DB.commit()
 
@@ -84,11 +95,18 @@ def save_run(run: dict) -> None:
     """Persist a changed run record."""
     with DB_LOCK:
         DB.execute(
-            "INSERT INTO runs VALUES (?, ?) "
+            "INSERT INTO runs (id, payload, created_at) VALUES (?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-            (run["run_id"], json.dumps(run)),
+            (run["run_id"], json.dumps(run), run["created_at"]),
         )
         DB.commit()
+        RUNS[run["run_id"]] = run
+
+
+def get_run(run_id: str) -> dict | None:
+    """Load a run from persistent storage, even after a backend restart."""
+    row = DB.execute("SELECT payload FROM runs WHERE id = ?", (run_id,)).fetchone()
+    return json.loads(row["payload"]) if row else None
 
 
 def save(claim: dict) -> None:
@@ -119,6 +137,7 @@ def begin_review(claim_id: str) -> dict:
         if claim["status"] != "waiting":
             raise HTTPException(409, "Claim is not waiting")
         claim["status"] = "in_progress"
+        claim.setdefault("thread_id", str(uuid.uuid4()))
         claim["activity"].append("Agent review started.")
         save(claim)
         return claim
@@ -156,6 +175,13 @@ class SignOff(BaseModel):
     handler: str = Field(min_length=1)
 
 
+class PayoutRequest(BaseModel):
+    policy_id: str
+    benefit: Benefit
+    lines: list[Line]
+    paid_by_others: float = Field(ge=0)
+
+
 class RunItem(BaseModel):
     claim_id: str
     description: str
@@ -170,7 +196,7 @@ class RunItemUpdate(BaseModel):
 
 
 app = FastAPI(title="UnderCover")
-seed()
+seed(reset=False)
 
 
 @app.get("/api/health", operation_id="health")
@@ -212,6 +238,22 @@ def instructions() -> dict[str, str]:
     }
 
 
+@app.post("/api/payout", operation_id="calculate_payout")
+def calculate_payout(request: PayoutRequest) -> dict:
+    """Calculate an approved claim payout under company rules."""
+    if request.policy_id not in POLICIES:
+        raise HTTPException(404, "Policy not found")
+    return dict(
+        work_out_payout(
+            POLICIES[request.policy_id],
+            request.benefit,
+            request.lines,
+            request.paid_by_others,
+            COMPANY["payout_approval_limit"],
+        )
+    )
+
+
 @app.post("/api/claims/{claim_id}/start", operation_id="start_claim")
 def start_claim(claim_id: str) -> dict:
     """Move a waiting claim into agent review."""
@@ -222,13 +264,24 @@ def start_claim(claim_id: str) -> dict:
 def work_claim(claim_id: str, background_tasks: BackgroundTasks) -> dict:
     """Start an agent run for a waiting claim."""
     begin_review(claim_id)
-    background_tasks.add_task(run_agent, claim_id)
+    background_tasks.add_task(notify_agent_work, claim_id)
     return {"status": "queued"}
 
 
 def run_agent(claim_id: str) -> None:
     """Run the claim agent after the API response is sent."""
-    run_claim_agent(claim_id, str(uuid.uuid4()), already_started=True)
+    notify_agent_work(claim_id)
+
+
+def notify_agent_work(claim_id: str) -> None:
+    """Ask the separate agent service to start a claim thread."""
+    url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
+    try:
+        httpx.post(
+            f"{url.rstrip('/')}/claims/{claim_id}/run", timeout=2
+        ).raise_for_status()
+    except httpx.HTTPError:
+        return
 
 
 @app.post("/api/claims/{claim_id}/progress", operation_id="record_progress")
@@ -248,6 +301,10 @@ def record_decision(claim_id: str, decision: Decision) -> dict:
     """Record a final claim decision."""
     with CLAIM_LOCK:
         claim = get_claim(claim_id)
+        if claim["decision"] is not None:
+            if claim["decision"] == decision.model_dump():
+                return claim
+            raise HTTPException(409, "A different decision is already recorded")
         if claim["status"] != "in_progress":
             raise HTTPException(409, "Claim is not in progress")
         if decision.decision != "approve" and decision.payout != 0:
@@ -257,6 +314,8 @@ def record_decision(claim_id: str, decision: Decision) -> dict:
             "waiting_for_signoff"
             if decision.decision == "approve"
             and decision.payout > COMPANY["payout_approval_limit"]
+            else "in_progress"
+            if decision.decision == "approve"
             else "decided"
         )
         claim["activity"].append(f"Decision recorded: {decision.decision}.")
@@ -265,18 +324,35 @@ def record_decision(claim_id: str, decision: Decision) -> dict:
 
 
 @app.post("/api/claims/{claim_id}/signoff", operation_id="sign_off_claim")
-def sign_off(claim_id: str, entry: SignOff) -> dict:
+def sign_off(claim_id: str, entry: SignOff, background_tasks: BackgroundTasks) -> dict:
     """Record handler sign-off for an approved claim."""
     with CLAIM_LOCK:
         claim = get_claim(claim_id)
+        if claim.get("signed_off"):
+            return claim
         if claim["status"] != "waiting_for_signoff":
             raise HTTPException(409, "Claim does not need sign-off")
         claim["signed_off"] = True
         claim["signed_off_by"] = entry.handler
-        claim["status"] = "decided"
+        claim["signed_off_at"] = datetime.now(UTC).isoformat()
+        claim["status"] = "in_progress"
         claim["activity"].append(f"Signed off by {entry.handler}.")
         save(claim)
+        background_tasks.add_task(notify_agent_resume, claim_id, entry.handler)
         return claim
+
+
+def notify_agent_resume(claim_id: str, handler: str) -> None:
+    """Ask the separate agent service to resume a saved claim thread."""
+    url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
+    try:
+        httpx.post(
+            f"{url.rstrip('/')}/claims/{claim_id}/resume",
+            json={"handler": handler},
+            timeout=2,
+        ).raise_for_status()
+    except httpx.HTTPError:
+        return
 
 
 @app.post("/api/claims/{claim_id}/pay", operation_id="pay_claim")
@@ -295,8 +371,13 @@ def pay_claim(claim_id: str, amount: Amount) -> dict:
         if amount.amount > decision["payout"]:
             raise HTTPException(422, "Payment exceeds approved payout")
         if claim["paid_amount"] is not None:
+            if claim["paid_amount"] == amount.amount:
+                return claim
             raise HTTPException(409, "Claim has already been paid")
         claim["paid_amount"] = amount.amount
+        claim["paid_at"] = datetime.now(UTC).isoformat()
+        claim["paid_by"] = claim.get("signed_off_by")
+        claim["status"] = "decided"
         claim["activity"].append(f"Payment recorded: ${amount.amount:,.2f}.")
         save(claim)
         return claim
@@ -305,7 +386,9 @@ def pay_claim(claim_id: str, amount: Amount) -> dict:
 @app.get("/api/runs/current", operation_id="get_current_run")
 def current_run() -> dict | None:
     """Read the latest agent run and its to-do list."""
-    row = DB.execute("SELECT payload FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+    row = DB.execute(
+        "SELECT payload FROM runs ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
     return json.loads(row["payload"]) if row else None
 
 
@@ -315,6 +398,7 @@ def create_run(plan: RunPlan) -> dict:
     run_id = str(uuid.uuid4())
     RUNS[run_id] = {
         "run_id": run_id,
+        "created_at": datetime.now(UTC).isoformat(),
         "status": "in_progress",
         "items": [
             {
@@ -333,7 +417,7 @@ def create_run(plan: RunPlan) -> dict:
 @app.post("/api/runs/{run_id}/items/{claim_id}", operation_id="update_run_item")
 def update_run_item(run_id: str, claim_id: str, update: RunItemUpdate) -> dict:
     """Update the status of one claim task in a run."""
-    run = RUNS.get(run_id)
+    run = RUNS.get(run_id) or get_run(run_id)
     if run is None:
         raise HTTPException(404, "Run not found")
     item = next((item for item in run["items"] if item["claim_id"] == claim_id), None)
@@ -347,7 +431,7 @@ def update_run_item(run_id: str, claim_id: str, update: RunItemUpdate) -> dict:
 @app.post("/api/runs/{run_id}/complete", operation_id="complete_run")
 def complete_run(run_id: str, summary: Progress) -> dict:
     """Mark a run complete with its short handler summary."""
-    run = RUNS.get(run_id)
+    run = RUNS.get(run_id) or get_run(run_id)
     if run is None:
         raise HTTPException(404, "Run not found")
     run["status"] = "complete"
@@ -401,6 +485,7 @@ def retry_claim(claim_id: str, retry: RetryAttempt) -> dict:
         if claim["decision"] is not None:
             raise HTTPException(409, "A decided claim cannot be retried")
         claim["attempts"] = retry.attempt
+        claim["thread_id"] = str(uuid.uuid4())
         claim["status"] = "in_progress" if retry.attempt == 1 else "waiting"
         claim["activity"].append(
             "Review will be retried."

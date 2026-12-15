@@ -7,7 +7,12 @@ export default defineConfig({
   use: { baseURL: "http://localhost:5173" },
   webServer: [
     {
-      command: "uv run -m uvicorn backend.main:app --port 8000",
+      command: "node scripts/agent_stub.mjs",
+      url: "http://127.0.0.1:8003/health",
+      reuseExistingServer: false,
+    },
+    {
+      command: "node scripts/start_e2e_backend.mjs",
       url: "http://127.0.0.1:8000/api/health",
       reuseExistingServer: true,
     },

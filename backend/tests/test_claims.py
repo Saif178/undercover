@@ -1,12 +1,17 @@
 """Tests for claims data and payment controls."""
 
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 
+import httpx
 import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from sqlalchemy.pool import QueuePool
 
 from backend import main
+from backend.database import create_database
+from backend.payout import Line, work_out_payout
 
 client = TestClient(main.app)
 
@@ -40,6 +45,94 @@ def test_health_queue_and_claim_context():
     assert detail["decision"] is None
 
 
+def test_payout_operation_uses_company_limit_and_plan_rules():
+    response = client.post(
+        "/api/payout",
+        json={
+            "policy_id": "POL-2001",
+            "benefit": "trip_delay",
+            "lines": [
+                {"description": "Hotel", "amount": 1200, "kind": "hotel", "nights": 1}
+            ],
+            "paid_by_others": 0,
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["payout"] <= 1000
+    assert result["needs_sign_off"] is False
+    assert result["calculation"]
+
+
+def test_database_configuration_uses_sqlite_or_four_connection_postgres_pool():
+    sqlite = create_database("sqlite:///:memory:")
+    assert sqlite.engine.dialect.name == "sqlite"
+    postgres = create_database(
+        "postgresql+psycopg://user:password@example.invalid/db",
+        initialize_schema=False,
+    )
+    assert postgres.engine.dialect.name == "postgresql"
+    assert isinstance(postgres.engine.pool, QueuePool)
+    assert postgres.engine.pool.size() == 4
+    assert postgres.engine.pool._max_overflow == 0
+    postgres.engine.dispose()
+
+
+def test_backend_entrypoint_loads_environment_and_starts_server(monkeypatch):
+    entrypoint = import_module("backend.__main__")
+    calls = []
+    monkeypatch.setattr(
+        entrypoint, "load_dotenv", lambda **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.setattr(
+        entrypoint.uvicorn, "run", lambda *args, **kwargs: calls.append(kwargs)
+    )
+    entrypoint.main()
+    assert calls[0] == {"override": True}
+    assert calls[1]["port"] == 8000
+
+
+def test_reseeding_restores_operational_claims_and_clears_runs():
+    client.post("/api/claims/CLM-1001/start")
+    client.post("/api/runs", json={"items": []})
+    main.seed()
+    claim = client.get("/api/claims/CLM-1001").json()
+    assert claim["status"] == "waiting"
+    assert claim["attempts"] == 0
+    assert client.get("/api/runs/current").json() is None
+    assert "evals" not in repr(client.get("/api/claims").json()).lower()
+
+
+def test_startup_seed_does_not_overwrite_persisted_claims_or_runs():
+    client.post("/api/claims/CLM-1001/start")
+    run = client.post("/api/runs", json={"items": []}).json()
+    main.seed(reset=False)
+    assert client.get("/api/claims/CLM-1001").json()["status"] == "in_progress"
+    assert client.get("/api/runs/current").json()["run_id"] == run["run_id"]
+
+
+def test_payout_rules_cover_line_limits_refunds_deductibles_and_signoff():
+    policy = main.POLICIES["POL-2001"]
+    result = work_out_payout(
+        policy,
+        "baggage",
+        [
+            Line(description="Cash", amount=300, kind="cash"),
+            Line(description="Bag", amount=800, kind="item", quantity=2),
+            Line(description="Hotel", amount=500, kind="hotel", nights=2),
+            Line(
+                description="Meals", amount=200, kind="meals_without_receipts", hours=25
+            ),
+            Line(description="Phone", amount=500, kind="electronics"),
+        ],
+        paid_by_others=100,
+        approval_limit=1000,
+    )
+    assert result["calculation"]
+    assert result["payout"] >= 0
+    assert result["needs_sign_off"] is (result["payout"] > 1000)
+
+
 def test_states_decision_and_signoff():
     assert client.get("/api/claims/CLM-1001").json()["status"] == "waiting"
     assert client.post("/api/claims/CLM-1001/start").json()["status"] == "in_progress"
@@ -62,8 +155,21 @@ def test_states_decision_and_signoff():
         client.post("/api/claims/CLM-1001/signoff", json={"handler": "Dana"}).json()[
             "status"
         ]
-        == "decided"
+        == "in_progress"
     )
+
+
+def test_signoff_persists_when_agent_service_is_unavailable(monkeypatch):
+    decide("CLM-1001", "approve", 1200)
+
+    def unavailable(*args, **kwargs):
+        raise httpx.ConnectError("service unavailable")
+
+    monkeypatch.setattr(main.httpx, "post", unavailable)
+    response = client.post("/api/claims/CLM-1001/signoff", json={"handler": "Dana"})
+    assert response.status_code == 200
+    assert response.json()["signed_off"] is True
+    assert response.json()["signed_off_at"]
 
 
 def test_payment_limit_and_approved_amount():
@@ -82,11 +188,17 @@ def test_payment_limit_and_approved_amount():
         client.post("/api/claims/CLM-1001/pay", json={"amount": 1201}).status_code
         == 422
     )
+    payment = client.post("/api/claims/CLM-1001/pay", json={"amount": 1200})
+    assert payment.json()["paid_amount"] == 1200
+    assert payment.json()["paid_by"] == "Dana"
+    assert payment.json()["paid_at"]
     assert (
-        client.post("/api/claims/CLM-1001/pay", json={"amount": 1200}).json()[
-            "paid_amount"
-        ]
-        == 1200
+        client.post("/api/claims/CLM-1001/pay", json={"amount": 1200}).json()
+        == payment.json()
+    )
+    assert (
+        client.post("/api/claims/CLM-1001/pay", json={"amount": 1100}).status_code
+        == 409
     )
 
 
@@ -111,6 +223,27 @@ def test_exact_limit_needs_no_signoff_and_nonapprovals_cannot_be_paid():
         ).status_code
         == 409
     )
+
+
+def test_decision_is_idempotent_only_for_the_same_decision():
+    assert client.post("/api/claims/CLM-1001/start").status_code == 200
+    payload = {
+        "decision": "decline",
+        "payout": 0,
+        "reason": (
+            "Section 5 excludes this loss. The records do not show a covered event."
+        ),
+    }
+    first = client.post("/api/claims/CLM-1001/decision", json=payload)
+    assert first.status_code == 200
+    assert (
+        client.post("/api/claims/CLM-1001/decision", json=payload).json()
+        == first.json()
+    )
+    payload["reason"] = (
+        "Section 5 excludes the event. The records support that outcome."
+    )
+    assert client.post("/api/claims/CLM-1001/decision", json=payload).status_code == 409
 
 
 def test_start_prevents_duplicate_work_and_eval_data_is_not_exposed():
@@ -220,9 +353,11 @@ def test_parallel_evidence_updates_are_serialized():
 
 
 def test_retry_marks_failed_claim_for_handler_and_prevents_decided_retry():
+    before = client.get("/api/claims/CLM-1001").json()
     failed = client.post("/api/claims/CLM-1001/retry", json={"attempt": 2}).json()
     assert failed["attempts"] == 2
     assert failed["status"] == "waiting"
+    assert failed["thread_id"] != before.get("thread_id")
     decide("CLM-1002", "decline", 0)
     assert (
         client.post("/api/claims/CLM-1002/retry", json={"attempt": 1}).status_code

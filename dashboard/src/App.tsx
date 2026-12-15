@@ -12,6 +12,9 @@ interface Claim {
   activity: string[];
   decision: { decision: string; payout: number; reason: string } | null;
   paid_amount: number | null;
+  paid_at?: string | null;
+  paid_by?: string | null;
+  signed_off_at?: string | null;
   signed_off: boolean;
   evidence_read?: string[];
 }
@@ -351,18 +354,14 @@ function ClaimActions({
       )}
       {selected.decision?.decision === "approve" &&
         selected.paid_amount === null &&
-        (selected.decision.payout <= 1000 || selected.signed_off) && (
-          <button
-            className="pay"
-            onClick={() =>
-              void act("pay", { amount: selected.decision?.payout ?? 0 })
-            }
-          >
-            Record payment {money(selected.decision.payout)}
-          </button>
-        )}
+        selected.status === "in_progress" && <span>Payment processing</span>}
       {selected.paid_amount !== null && (
-        <span className="paid">Paid {money(selected.paid_amount)}</span>
+        <span className="paid">
+          Paid {money(selected.paid_amount)}
+          {selected.paid_by && ` by ${selected.paid_by}`}
+          {selected.paid_at &&
+            ` · ${new Date(selected.paid_at).toLocaleString()}`}
+        </span>
       )}
     </div>
   );

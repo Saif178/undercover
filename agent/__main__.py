@@ -1,5 +1,14 @@
 """Run the UnderCover claims agent from the command line."""
 
-from agent.main import main
+from importlib import import_module
 
-main()
+from dotenv import load_dotenv
+
+
+def start() -> None:
+    """Load local settings before importing the CLI and starting a run."""
+    load_dotenv(override=True)
+    import_module("agent.main").main()
+
+
+start()

@@ -12,6 +12,10 @@ interface E2EClaim {
   evidence_read: string[];
   decision: { decision: string; payout: number; reason: string } | null;
   signed_off: boolean;
+  signed_off_by: string | null;
+  signed_off_at: string | null;
+  paid_by: string | null;
+  paid_at: string | null;
   paid_amount: number | null;
   policy: {
     plan: string;
@@ -56,7 +60,11 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     ],
     decision: null,
     signed_off: false,
+    signed_off_by: null,
+    signed_off_at: null,
     paid_amount: null,
+    paid_by: null,
+    paid_at: null,
     policy: {
       plan: "premium",
       purchased_on: "2026-04-22",
@@ -127,10 +135,10 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     if (url.pathname.endsWith("/signoff")) {
       claim.status = "decided";
       claim.signed_off = true;
-      return route.fulfill({ json: claim });
-    }
-    if (url.pathname.endsWith("/pay")) {
+      claim.signed_off_by = "Claims handler";
       claim.paid_amount = 1200;
+      claim.paid_by = "Claims handler";
+      claim.paid_at = new Date().toISOString();
       return route.fulfill({ json: claim });
     }
     if (url.pathname === "/api/claims/CLM-1001")
@@ -169,10 +177,8 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   ).toHaveCount(0);
   await page.getByRole("button", { name: "Sign off" }).click();
   await expect(
-    page.getByRole("button", { name: /Record payment/ }),
+    page.getByText(/Paid \$1,200.00 by Claims handler/),
   ).toBeVisible();
-  await page.getByRole("button", { name: /Record payment/ }).click();
-  await expect(page.getByText("Paid $1,200.00")).toBeVisible();
   await expect(
     page.getByText("Plan waiting claims in an efficient order."),
   ).toBeVisible();
@@ -184,4 +190,35 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   await expect(
     page.getByLabel("Claims queue").getByText("decided"),
   ).toBeVisible();
+});
+
+test("a dashboard sign-off reaches the agent stand-in and records payment", async ({
+  page,
+  request,
+}) => {
+  const base = "http://127.0.0.1:8000/api/claims/CLM-1001";
+  await request.post(`${base}/start`);
+  const decision = await request.post(`${base}/decision`, {
+    data: {
+      decision: "approve",
+      payout: 1200,
+      reason:
+        "Section 3 covers the delay. The hotel receipt supports the expense.",
+    },
+  });
+  expect(decision.ok()).toBeTruthy();
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /CLM-1001/ }).click();
+  await page.getByRole("button", { name: "Sign off" }).click();
+  await expect(page.getByText(/Paid \$1,200.00 by Claims handler/)).toBeVisible(
+    {
+      timeout: 5000,
+    },
+  );
+  const claim = (await (await request.get(base)).json()) as E2EClaim;
+  expect(claim.signed_off).toBe(true);
+  expect(claim.paid_amount).toBe(1200);
+  expect(claim.paid_by).toBe("Claims handler");
+  expect(claim.paid_at).toBeTruthy();
 });
