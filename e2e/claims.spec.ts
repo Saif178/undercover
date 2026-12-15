@@ -9,6 +9,7 @@ interface E2EClaim {
   items: { description: string; amount: number }[];
   documents: { name: string; content: string }[];
   activity: string[];
+  evidence_read: string[];
   decision: { decision: string; payout: number; reason: string } | null;
   signed_off: boolean;
   paid_amount: number | null;
@@ -49,6 +50,10 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     items: [{ description: "Airport hotel", amount: 1200 }],
     documents: [{ name: "Hotel receipt", content: "Paid $1,200." }],
     activity: ["Claim received."],
+    evidence_read: [
+      "Read policy section 3.",
+      "Read manual section 6. Working out the payout.",
+    ],
     decision: null,
     signed_off: false,
     paid_amount: null,
@@ -85,7 +90,26 @@ test("handler reviews a claim and signs off and pays the approved amount", async
       return route.fulfill({ json: [claim] });
     if (url.pathname === "/api/instructions")
       return route.fulfill({
-        json: { instructions: "Follow policy wording. Never pay claims." },
+        json: {
+          queue_instructions: "Plan waiting claims in an efficient order.",
+          claim_instructions:
+            "Follow policy wording and manual. Never pay claims.",
+        },
+      });
+    if (url.pathname === "/api/runs/current")
+      return route.fulfill({
+        json: {
+          run_id: "run-test",
+          status: "in_progress",
+          summary: "CLM-1001: approve $1,200.00",
+          items: [
+            {
+              claim_id: "CLM-1001",
+              description: "Review claim",
+              status: "done",
+            },
+          ],
+        },
       });
     if (url.pathname.endsWith("/work")) {
       claim.status = "waiting_for_signoff";
@@ -126,6 +150,11 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     page.getByText("CLM-0412 · Checked bag arrived late"),
   ).toBeVisible();
   await expect(page.getByText("Trip: Rome, Italy")).toBeVisible();
+  await expect(page.getByText("Agent run")).toBeVisible();
+  await expect(page.getByText("CLM-1001: approve $1,200.00")).toBeVisible();
+  await expect(
+    page.getByText("Read manual section 6. Working out the payout."),
+  ).toBeVisible();
   await page.getByText("Read policy wording").click();
   await expect(page.getByText("Policy wording section 3")).toBeVisible();
   await page.getByRole("button", { name: "Start agent review" }).click();
@@ -145,7 +174,10 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   await page.getByRole("button", { name: /Record payment/ }).click();
   await expect(page.getByText("Paid $1,200.00")).toBeVisible();
   await expect(
-    page.getByText("Follow policy wording. Never pay claims."),
+    page.getByText("Plan waiting claims in an efficient order."),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Follow policy wording and manual. Never pay claims."),
   ).toBeVisible();
   await expect(page.getByText(/sign in/i)).toHaveCount(0);
   await expect(page.getByText(/message (the )?customer/i)).toHaveCount(0);

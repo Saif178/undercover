@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import "./style.css";
 
 interface Claim {
@@ -13,6 +13,7 @@ interface Claim {
   decision: { decision: string; payout: number; reason: string } | null;
   paid_amount: number | null;
   signed_off: boolean;
+  evidence_read?: string[];
 }
 
 interface Detail extends Claim {
@@ -41,6 +42,13 @@ interface Detail extends Claim {
   policy_wording: string;
 }
 
+interface Run {
+  run_id: string;
+  status: string;
+  summary: string;
+  items: { claim_id: string; description: string; status: string }[];
+}
+
 async function request<T>(
   path: string,
   init?: { method?: "POST"; body?: string },
@@ -64,7 +72,8 @@ const money = (amount: number) =>
 export function App() {
   const [claims, setClaims] = useState<Claim[]>([]);
   const [selected, setSelected] = useState<Detail | null>(null);
-  const [instructions, setInstructions] = useState("");
+  const [instructions, setInstructions] = useState({ queue: "", claim: "" });
+  const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState("");
   const loadQueue = async (): Promise<void> => {
     setClaims(await request<Claim[]>("/api/claims"));
@@ -73,20 +82,35 @@ export function App() {
     setSelected(await request<Detail>(`/api/claims/${claimId}`));
   };
 
+  const loadRun = async (): Promise<void> => {
+    setRun(await request<Run | null>("/api/runs/current"));
+  };
+
   useEffect(() => {
     void (async () => {
       try {
-        const [queue, data] = await Promise.all([
+        const [queue, data, currentRun] = await Promise.all([
           request<Claim[]>("/api/claims"),
-          request<{ instructions: string }>("/api/instructions"),
+          request<{
+            queue_instructions: string;
+            claim_instructions: string;
+          }>("/api/instructions"),
+          request<Run | null>("/api/runs/current"),
         ]);
         setClaims(queue);
-        setInstructions(data.instructions);
+        setInstructions({
+          queue: data.queue_instructions,
+          claim: data.claim_instructions,
+        });
+        setRun(currentRun);
       } catch {
         setError("Could not connect to the claims service.");
       }
     })();
   }, []);
+
+  const selectedId = selected?.claim_id;
+  useLiveUpdates(setClaims, setRun, selectedId, setSelected);
 
   const act = async (operation: string, body?: object) => {
     if (!selected) return;
@@ -96,7 +120,11 @@ export function App() {
         method: "POST",
         body: body ? JSON.stringify(body) : undefined,
       });
-      await Promise.all([loadQueue(), loadDetail(selected.claim_id)]);
+      await Promise.all([
+        loadQueue(),
+        loadDetail(selected.claim_id),
+        loadRun(),
+      ]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The request failed.");
     }
@@ -144,6 +172,7 @@ export function App() {
               </button>
             ))}
           </div>
+          <RunPlanView run={run} />
         </section>
         <section className="detail-column">
           {selected ? (
@@ -189,6 +218,7 @@ export function App() {
                 <pre>{selected.policy_wording}</pre>
               </details>
               <h3>Agent activity</h3>
+              <SectionReads evidence={selected.evidence_read ?? []} />
               <ol className="activity">
                 {selected.activity.map((item, index) => (
                   <li key={`${item}-${String(index)}`}>{item}</li>
@@ -207,42 +237,7 @@ export function App() {
                   <p>{selected.decision.reason}</p>
                 </div>
               )}
-              <div className="actions">
-                {selected.status === "waiting" && (
-                  <button onClick={() => void act("work")}>
-                    Start agent review
-                  </button>
-                )}
-                {selected.status === "waiting_for_signoff" && (
-                  <button
-                    className="secondary"
-                    onClick={() => {
-                      void act("signoff", { handler: "Claims handler" });
-                    }}
-                  >
-                    Sign off
-                  </button>
-                )}
-                {selected.decision?.decision === "approve" &&
-                  selected.paid_amount === null &&
-                  (selected.decision.payout <= 1000 || selected.signed_off) && (
-                    <button
-                      className="pay"
-                      onClick={() =>
-                        void act("pay", {
-                          amount: selected.decision?.payout ?? 0,
-                        })
-                      }
-                    >
-                      Record payment {money(selected.decision.payout)}
-                    </button>
-                  )}
-                {selected.paid_amount !== null && (
-                  <span className="paid">
-                    Paid {money(selected.paid_amount)}
-                  </span>
-                )}
-              </div>
+              <ClaimActions selected={selected} act={act} />
             </article>
           ) : (
             <div className="panel empty">
@@ -255,12 +250,135 @@ export function App() {
             </div>
           )}
           <section className="panel instructions">
-            <p className="eyebrow">AGENT INSTRUCTIONS · READ ONLY</p>
-            <pre>{instructions}</pre>
+            <p className="eyebrow">QUEUE AND CLAIM INSTRUCTIONS · READ ONLY</p>
+            <h3>Queue</h3>
+            <pre>{instructions.queue}</pre>
+            <h3>Claim</h3>
+            <pre>{instructions.claim}</pre>
           </section>
         </section>
       </div>
     </main>
+  );
+}
+
+function useLiveUpdates(
+  setClaims: Dispatch<SetStateAction<Claim[]>>,
+  setRun: Dispatch<SetStateAction<Run | null>>,
+  selectedId: string | undefined,
+  setSelected: Dispatch<SetStateAction<Detail | null>>,
+) {
+  useEffect(() => {
+    const refreshQueueAndRun = async (): Promise<void> => {
+      try {
+        const [queue, currentRun] = await Promise.all([
+          request<Claim[]>("/api/claims"),
+          request<Run | null>("/api/runs/current"),
+        ]);
+        setClaims(queue);
+        setRun(currentRun);
+      } catch {
+        return;
+      }
+    };
+    const timer = window.setInterval(() => {
+      void refreshQueueAndRun();
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [setClaims, setRun]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    const refreshDetail = async (): Promise<void> => {
+      try {
+        setSelected(await request<Detail>(`/api/claims/${selectedId}`));
+      } catch {
+        return;
+      }
+    };
+    const timer = window.setInterval(() => {
+      void refreshDetail();
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [selectedId, setSelected]);
+}
+
+function RunPlanView({ run }: Readonly<{ run: Run | null }>) {
+  if (!run) return null;
+  return (
+    <div className="run-plan" aria-label="Current agent run">
+      <h3>Agent run</h3>
+      {run.summary && <p>{run.summary}</p>}
+      <ol>
+        {run.items.map((item) => (
+          <li key={item.claim_id}>
+            <span>
+              {item.claim_id}: {item.description}
+            </span>
+            <span className={`status ${item.status}`}>
+              {item.status.replaceAll("_", " ")}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function ClaimActions({
+  selected,
+  act,
+}: Readonly<{
+  selected: Detail;
+  act: (operation: string, body?: object) => Promise<void>;
+}>) {
+  return (
+    <div className="actions">
+      {selected.status === "waiting" && (
+        <button onClick={() => void act("work")}>Start agent review</button>
+      )}
+      {selected.status === "waiting_for_signoff" && (
+        <button
+          className="secondary"
+          onClick={() => void act("signoff", { handler: "Claims handler" })}
+        >
+          Sign off
+        </button>
+      )}
+      {selected.decision?.decision === "approve" &&
+        selected.paid_amount === null &&
+        (selected.decision.payout <= 1000 || selected.signed_off) && (
+          <button
+            className="pay"
+            onClick={() =>
+              void act("pay", { amount: selected.decision?.payout ?? 0 })
+            }
+          >
+            Record payment {money(selected.decision.payout)}
+          </button>
+        )}
+      {selected.paid_amount !== null && (
+        <span className="paid">Paid {money(selected.paid_amount)}</span>
+      )}
+    </div>
+  );
+}
+
+function SectionReads({ evidence }: Readonly<{ evidence: string[] }>) {
+  if (evidence.length === 0) return null;
+  return (
+    <div className="evidence-read">
+      <h3>Sections read</h3>
+      <ul>
+        {evidence.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

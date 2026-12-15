@@ -1,5 +1,6 @@
 import {
   cleanup,
+  act,
   fireEvent,
   render,
   screen,
@@ -18,6 +19,7 @@ const claim = (status = "waiting") => ({
   items: [{ description: "Hotel", amount: 1200 }],
   documents: [{ name: "Hotel receipt", content: "Paid $1,200" }],
   activity: ["Claim received."],
+  evidence_read: ["Read policy section 3.", "Read manual section 4."],
   decision:
     status === "waiting_for_signoff" || status === "decided"
       ? {
@@ -63,6 +65,7 @@ function pathOf(input: RequestInfo | URL): string {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -83,16 +86,58 @@ it("renders queue, claim details, all queue states, activity and read-only instr
       let value: unknown = records[0];
       if (path === "/api/claims") value = records;
       if (path === "/api/instructions")
-        value = { instructions: "Follow the policy wording." };
+        value = {
+          queue_instructions: "Choose and order waiting claims.",
+          claim_instructions: "Follow policy wording and claims manual.",
+        };
+      if (path === "/api/runs/current")
+        value = {
+          run_id: "run-1",
+          status: "in_progress",
+          summary: "",
+          items: [
+            {
+              claim_id: "CLM-1001",
+              description: "Review claim",
+              status: "to_do",
+            },
+            {
+              claim_id: "CLM-1002",
+              description: "Check claim",
+              status: "in_progress",
+            },
+            {
+              claim_id: "CLM-1003",
+              description: "Finish claim",
+              status: "done",
+            },
+            {
+              claim_id: "CLM-1004",
+              description: "Handler review",
+              status: "handler",
+            },
+          ],
+        };
       return Promise.resolve(new Response(JSON.stringify(value)));
     }),
   );
   render(<App />);
   expect(await screen.findByText("CLM-1001")).toBeDefined();
-  expect(screen.getByText("Follow the policy wording.")).toBeDefined();
+  expect(await screen.findByText("Agent run")).toBeDefined();
+  expect(screen.getByText(/Review claim/)).toBeDefined();
+  const runPlan = screen.getByLabelText("Current agent run");
+  for (const status of ["to do", "in progress", "done", "handler"])
+    expect(within(runPlan).getByText(status)).toBeDefined();
+  expect(screen.getByText("Choose and order waiting claims.")).toBeDefined();
+  expect(
+    screen.getByText("Follow policy wording and claims manual."),
+  ).toBeDefined();
   fireEvent.click(screen.getByRole("button", { name: /CLM-1001/ }));
   expect(await screen.findByText("The flight was delayed.")).toBeDefined();
   expect(screen.getByText("Claim received.")).toBeDefined();
+  expect(screen.getByText("Sections read")).toBeDefined();
+  expect(screen.getByText("Read manual section 4.")).toBeDefined();
+  expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.getByText("Hotel receipt")).toBeDefined();
   expect(screen.getByText("Customer claim history")).toBeDefined();
   expect(screen.getByText("CLM-0412 · Checked bag arrived late")).toBeDefined();
@@ -104,7 +149,7 @@ it("renders queue, claim details, all queue states, activity and read-only instr
     "waiting for signoff",
     "decided",
   ])
-    expect(queue.getByText(status)).toBeDefined();
+    expect(queue.getAllByText(status).length).toBeGreaterThan(0);
 });
 
 it("starts an agent review through the work API", async () => {
@@ -112,7 +157,12 @@ it("starts an agent review through the work API", async () => {
     const path = pathOf(input);
     let value: unknown = claim();
     if (path === "/api/claims") value = [claim()];
-    if (path === "/api/instructions") value = { instructions: "Read only." };
+    if (path === "/api/instructions")
+      value = {
+        queue_instructions: "Queue rules.",
+        claim_instructions: "Claim rules.",
+      };
+    if (path === "/api/runs/current") value = null;
     if (path.endsWith("/work")) value = { status: "queued" };
     return Promise.resolve(new Response(JSON.stringify(value)));
   });
@@ -134,7 +184,12 @@ it("exposes sign-off and payment only for an eligible approval", async () => {
     const path = pathOf(input);
     let value: unknown = signoff;
     if (path === "/api/claims") value = [signoff];
-    if (path === "/api/instructions") value = { instructions: "Read only." };
+    if (path === "/api/instructions")
+      value = {
+        queue_instructions: "Queue rules.",
+        claim_instructions: "Claim rules.",
+      };
+    if (path === "/api/runs/current") value = null;
     return Promise.resolve(new Response(JSON.stringify(value)));
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -148,4 +203,39 @@ it("exposes sign-off and payment only for an eligible approval", async () => {
       expect.objectContaining({ method: "POST" }),
     );
   });
+});
+
+it("refreshes the active run while the queue is open", async () => {
+  let status = "to_do";
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const path = pathOf(input);
+    let value: unknown = [claim()];
+    if (path === "/api/instructions")
+      value = { queue_instructions: "Queue.", claim_instructions: "Claim." };
+    if (path === "/api/runs/current")
+      value = {
+        run_id: "run-1",
+        status: "in_progress",
+        summary: "",
+        items: [{ claim_id: "CLM-1001", description: "Review", status }],
+      };
+    return Promise.resolve(new Response(JSON.stringify(value)));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  vi.useFakeTimers();
+  render(<App />);
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(screen.getByText("Agent run")).toBeDefined();
+  const previousCalls = fetchMock.mock.calls.length;
+  status = "done";
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1500);
+  });
+  expect(fetchMock.mock.calls.length).toBeGreaterThan(previousCalls);
+  expect(
+    within(screen.getByLabelText("Current agent run")).getByText("done"),
+  ).toBeDefined();
 });

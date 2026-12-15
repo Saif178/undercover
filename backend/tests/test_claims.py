@@ -152,3 +152,79 @@ def test_routes_have_operation_ids_docstrings_and_no_optional_inputs():
 
 def test_unknown_claim_is_not_found():
     assert client.get("/api/claims/unknown").status_code == 404
+
+
+def test_run_plan_and_item_status_are_persisted_in_order():
+    created = client.post(
+        "/api/runs",
+        json={
+            "items": [
+                {"claim_id": "CLM-1002", "description": "Review second"},
+                {"claim_id": "CLM-1001", "description": "Review first"},
+            ]
+        },
+    ).json()
+    assert [item["claim_id"] for item in created["items"]] == ["CLM-1002", "CLM-1001"]
+    updated = client.post(
+        f"/api/runs/{created['run_id']}/items/CLM-1002", json={"status": "done"}
+    ).json()
+    assert updated["items"][0]["status"] == "done"
+    assert client.get("/api/runs/current").json() == updated
+    assert (
+        client.post(
+            f"/api/runs/{created['run_id']}/complete", json={"message": "Two reviewed."}
+        ).json()["status"]
+        == "complete"
+    )
+
+
+def test_reference_search_read_and_evidence_recording():
+    assert (
+        "4. Working a claim"
+        in client.get(
+            "/api/references/manual", params={"query": "Read every document"}
+        ).json()["sections"]
+    )
+    section = client.get(
+        "/api/references/manual/section", params={"section": "4. Working a claim"}
+    ).json()
+    assert "Read every document" in section["content"]
+    client.post("/api/claims/CLM-1001/start")
+    evidence = client.post(
+        "/api/claims/CLM-1001/evidence",
+        json={"message": "Read manual section 4. Working a claim."},
+    ).json()
+    assert evidence["evidence_read"] == ["Read manual section 4. Working a claim."]
+
+
+def test_instructions_expose_separate_queue_and_claim_prompts():
+    instructions = client.get("/api/instructions").json()
+    assert "JSON array" in instructions["queue_instructions"]
+    assert "claims manual" in instructions["claim_instructions"]
+
+
+def test_parallel_evidence_updates_are_serialized():
+    client.post("/api/claims/CLM-1001/start")
+
+    def record(index: int) -> int:
+        return client.post(
+            "/api/claims/CLM-1001/evidence",
+            json={"message": f"Read section {index}."},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        statuses = list(executor.map(record, range(5)))
+    assert statuses == [200] * 5
+    evidence = client.get("/api/claims/CLM-1001").json()["evidence_read"]
+    assert len(evidence) == 5
+
+
+def test_retry_marks_failed_claim_for_handler_and_prevents_decided_retry():
+    failed = client.post("/api/claims/CLM-1001/retry", json={"attempt": 2}).json()
+    assert failed["attempts"] == 2
+    assert failed["status"] == "waiting"
+    decide("CLM-1002", "decline", 0)
+    assert (
+        client.post("/api/claims/CLM-1002/retry", json={"attempt": 1}).status_code
+        == 409
+    )
