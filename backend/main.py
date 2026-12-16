@@ -517,7 +517,7 @@ def start_evaluation(request: EvaluationStart) -> dict:
     url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
     try:
         response = httpx.post(
-            f"{url.rstrip('/')}/evaluations", json=request.model_dump(), timeout=30
+            f"{url.rstrip('/')}/evaluations", json=request.model_dump(), timeout=60
         )
     except httpx.HTTPError as error:
         raise HTTPException(

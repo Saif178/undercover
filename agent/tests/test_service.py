@@ -94,3 +94,52 @@ def test_dispatch_start_is_nonblocking_and_rejects_a_second_run(monkeypatch):
     monkeypatch.setattr(service.dispatcher, "dispatch", lambda run_id, n: None)
     service.run_dispatch("run-1", 4)
     assert service.RUN_ACTIVE["value"] is False
+
+
+def test_evaluation_copy_creation_allows_remote_database_latency(monkeypatch):
+    calls = []
+    service.RUN_ACTIVE["value"] = False
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"run_id": "eval-1", "claim_ids": ["copy-1"]}
+
+    class Client:
+        def __init__(self, **kwargs):
+            calls.append({"timeout": kwargs["timeout"]})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def post(self, path, json=None):
+            calls.append({"path": path, "body": json})
+            return Response()
+
+    class BackgroundThread:
+        def __init__(self, target, args, daemon):
+            self.target = target
+            self.args = args
+            self.daemon = daemon
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(service.httpx, "Client", Client)
+    monkeypatch.setattr(service.threading, "Thread", BackgroundThread)
+    response = TestClient(service.app).post(
+        "/evaluations",
+        json={"dataset": "held_out", "size": "tiny", "concurrency": 5},
+    )
+    assert response.json() == {"run_id": "eval-1", "status": "in_progress"}
+    assert calls[-1] == {
+        "path": "/api/evaluations/create",
+        "body": {"dataset": "held_out", "size": "tiny", "concurrency": 5},
+    }
+    assert calls[-2]["timeout"] == 60
+    service.RUN_ACTIVE["value"] = False

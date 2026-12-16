@@ -119,7 +119,7 @@ def start_evaluation(request: EvaluationRequest) -> dict:
             raise HTTPException(409, "A dispatch or evaluation is already running")
         RUN_ACTIVE["value"] = True
     try:
-        with httpx.Client(base_url=BACKEND_URL, timeout=10) as client:
+        with httpx.Client(base_url=BACKEND_URL, timeout=60) as client:
             response = client.post("/api/evaluations/create", json=request.model_dump())
             response.raise_for_status()
             run = response.json()

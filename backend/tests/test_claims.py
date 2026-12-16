@@ -198,7 +198,7 @@ def test_dispatch_handoffs_allow_remote_database_startup_time(monkeypatch):
         )["status"]
         == "in_progress"
     )
-    assert calls[-1][1]["timeout"] == 30
+    assert calls[-1][1]["timeout"] == 60
 
 
 def test_payment_limit_and_approved_amount():

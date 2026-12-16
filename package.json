@@ -9,7 +9,7 @@
     "prepare": "lefthook install && playwright install chromium",
     "dev": "concurrently -k -n backend,dashboard,agent npm:dev:backend npm:dev:dashboard npm:dev:agent",
     "dev:backend": "uv run -m backend",
-    "dev:agent": "uv run -m agent.service",
+    "dev:agent": "node scripts/start_agent.mjs",
     "dev:dashboard": "vite dashboard",
     "seed": "uv run --env-file .env python -c \"from backend.main import seed; seed()\"",
     "format": "uv run ruff format && prettier --write -u dashboard e2e *.config.*",
