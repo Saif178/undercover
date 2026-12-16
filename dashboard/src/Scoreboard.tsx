@@ -13,6 +13,8 @@ interface Evaluation {
     decision_accuracy: number;
     accuracy: number;
     cost_of_mistakes: number;
+    grade: number | null;
+    judge_cost: number;
     straight_through: number;
     model_cost_per_claim: number;
     time_per_claim: number;
@@ -25,6 +27,10 @@ interface Evaluation {
     decision_accuracy: boolean;
     accuracy: boolean;
     mistake_cost: number;
+    grade: number | null;
+    letter: string | null;
+    same_grounds: number | boolean | null;
+    same_section: number | boolean | null;
   }[];
 }
 
@@ -44,7 +50,12 @@ export function Scoreboard({
   const [error, setError] = useState("");
 
   const load = async (): Promise<void> => {
-    setEvaluations(await request<Evaluation[]>("/api/evaluations"));
+    setError("");
+    try {
+      setEvaluations(await request<Evaluation[]>("/api/evaluations"));
+    } catch {
+      setError("Could not load evaluations. Try again.");
+    }
   };
 
   useEffect(() => {
@@ -54,7 +65,7 @@ export function Scoreboard({
         if (active) setEvaluations(data);
       })
       .catch(() => {
-        if (active) setError("Could not load evaluations.");
+        if (active) setError("Could not load evaluations. Try again.");
       });
     return () => {
       active = false;
@@ -89,9 +100,12 @@ export function Scoreboard({
       <p className="eyebrow">MODEL EVALUATIONS</p>
       <h2>Scoreboard</h2>
       {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
+        <div role="alert" className="error-state">
+          <p className="error">{error}</p>
+          <button className="secondary" onClick={() => void load()}>
+            Retry loading evaluations
+          </button>
+        </div>
       )}
       <div className="evaluation-controls">
         <label>
@@ -142,7 +156,7 @@ export function Scoreboard({
           Start evaluation
         </button>
       </div>
-      <ol>
+      <ol className="evaluation-list">
         {evaluations.map((evaluation) => (
           <li key={evaluation.run_id}>
             <button
@@ -166,7 +180,7 @@ export function Scoreboard({
             {selected.model} · reasoning {selected.reasoning_effort ?? "none"}
           </p>
           <MetricList metrics={selected.metrics} />
-          <ol>
+          <ol className="evaluation-claims">
             {selected.claims.map((comparison) => (
               <li
                 key={comparison.claim.claim_id}
@@ -181,6 +195,14 @@ export function Scoreboard({
                   Handler: {comparison.handler.decision}{" "}
                   {money(comparison.handler.payout)}
                 </span>
+                <span>
+                  Explanation grade: {comparison.letter ?? "Not graded"}
+                  {comparison.grade == null
+                    ? ""
+                    : ` (${comparison.grade.toFixed(2)}/3)`}
+                </span>
+                <span>Same grounds: {yesNo(comparison.same_grounds)}</span>
+                <span>Same section: {yesNo(comparison.same_section)}</span>
                 <button
                   className="secondary"
                   onClick={() => {
@@ -212,6 +234,17 @@ function MetricList({ metrics }: Readonly<{ metrics: Evaluation["metrics"] }>) {
         Cost of mistakes <span>{money(metrics.cost_of_mistakes)}</span>
       </li>
       <li>
+        Average explanation grade{" "}
+        <span>
+          {metrics.grade === null
+            ? "Not graded"
+            : `${metrics.grade.toFixed(2)} / 3`}
+        </span>
+      </li>
+      <li>
+        Judge cost <span>{money(metrics.judge_cost)}</span>
+      </li>
+      <li>
         Straight-through rate{" "}
         <span>{(metrics.straight_through * 100).toFixed(1)}%</span>
       </li>
@@ -226,4 +259,12 @@ function MetricList({ metrics }: Readonly<{ metrics: Evaluation["metrics"] }>) {
       </li>
     </ul>
   );
+}
+
+type BooleanMeasure = number | boolean | null;
+
+function yesNo(value: BooleanMeasure): string {
+  if (value === null) return "Not graded";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  return value >= 0.5 ? "Yes" : "No";
 }

@@ -1,10 +1,13 @@
 """The UnderCover claims API."""
 
+import difflib
 import json
 import os
 import re
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
@@ -15,6 +18,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent.main import CLAIM_PROMPT
+from backend import judge
 from backend.auth import verify_supabase_token
 from backend.database import create_database
 from backend.payout import Benefit, Line, work_out_payout
@@ -33,6 +37,93 @@ MANUAL = [""]
 RUNS: dict[str, dict] = {}
 MIN_REASON_SENTENCES = 2
 MAX_REASON_SENTENCES = 3
+
+
+def seed_improvement_state(reset: bool) -> None:
+    """Create and seed versioned configuration, recipe and setting records."""
+    for statement in (
+        "CREATE TABLE IF NOT EXISTS configuration_versions ("
+        "version INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS configuration_state ("
+        "id INTEGER PRIMARY KEY, current_version INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS recipe_versions ("
+        "version INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS recipe_state ("
+        "id INTEGER PRIMARY KEY, current_version INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS improvement_settings ("
+        "id INTEGER PRIMARY KEY, payload TEXT NOT NULL, "
+        "changed_by TEXT NOT NULL, changed_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS setting_history ("
+        "id TEXT PRIMARY KEY, payload TEXT NOT NULL, "
+        "changed_by TEXT NOT NULL, changed_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS evaluation_grades ("
+        "evaluation_id TEXT NOT NULL, claim_id TEXT NOT NULL, "
+        "payload TEXT NOT NULL, PRIMARY KEY (evaluation_id, claim_id))",
+        "CREATE TABLE IF NOT EXISTS improvement_rounds ("
+        "id TEXT PRIMARY KEY, payload TEXT NOT NULL)",
+    ):
+        DB.execute(statement)
+    if reset:
+        for table in (
+            "DELETE FROM evaluation_grades",
+            "DELETE FROM configuration_versions",
+            "DELETE FROM configuration_state",
+            "DELETE FROM recipe_versions",
+            "DELETE FROM recipe_state",
+            "DELETE FROM improvement_settings",
+            "DELETE FROM setting_history",
+            "DELETE FROM improvement_rounds",
+        ):
+            DB.execute(table)
+    if (
+        DB.execute("SELECT version FROM configuration_versions LIMIT 1").fetchone()
+        is None
+    ):
+        configuration = {
+            "version": 1,
+            "instructions": CLAIM_PROMPT,
+            "model": "openai/gpt-6-luna",
+            "reasoning_effort": "low",
+            "reason": "Initial claim agent configuration.",
+            "proposed_by": "UnderCover",
+            "approved_by": "UnderCover",
+            "approved_at": datetime.now(UTC).isoformat(),
+        }
+        DB.execute(
+            "INSERT INTO configuration_versions VALUES (?, ?)",
+            (1, json.dumps(configuration)),
+        )
+        DB.execute("INSERT INTO configuration_state VALUES (1, 1)")
+    if DB.execute("SELECT version FROM recipe_versions LIMIT 1").fetchone() is None:
+        recipe = {
+            "version": 1,
+            "recipe": (ROOT / "data" / "improver_recipe.md").read_text(
+                encoding="utf-8"
+            ),
+            "reason": "Initial improvement recipe from the Week 2 Day 5 lab.",
+            "proposed_by": "UnderCover",
+            "approved_by": "UnderCover",
+            "approved_at": datetime.now(UTC).isoformat(),
+        }
+        DB.execute("INSERT INTO recipe_versions VALUES (?, ?)", (1, json.dumps(recipe)))
+        DB.execute("INSERT INTO recipe_state VALUES (1, 1)")
+    if (
+        DB.execute("SELECT id FROM improvement_settings WHERE id = 1").fetchone()
+        is None
+    ):
+        defaults = json.loads(
+            (ROOT / "data" / "improvement_settings.json").read_text(encoding="utf-8")
+        )
+        settings = {"approval_limit": COMPANY["payout_approval_limit"], **defaults}
+        changed_at = datetime.now(UTC).isoformat()
+        DB.execute(
+            "INSERT INTO improvement_settings VALUES (1, ?, ?, ?)",
+            (json.dumps(settings), "System", changed_at),
+        )
+        DB.execute(
+            "INSERT INTO setting_history VALUES (?, ?, ?, ?)",
+            (str(uuid.uuid4()), json.dumps(settings), "System", changed_at),
+        )
 
 
 def seed(reset: bool = True) -> None:
@@ -91,6 +182,7 @@ def seed(reset: bool = True) -> None:
         "CREATE TABLE IF NOT EXISTS handlers (email TEXT PRIMARY KEY, "
         "payload TEXT NOT NULL)"
     )
+    seed_improvement_state(reset)
     handlers = json.loads(
         (ROOT / "data" / "handlers.json").read_text(encoding="utf-8-sig")
     )
@@ -195,6 +287,7 @@ def begin_review(claim_id: str) -> dict:
             raise HTTPException(409, "Claim is not waiting")
         claim["status"] = "in_progress"
         claim.setdefault("thread_id", str(uuid.uuid4()))
+        claim.setdefault("configuration", configuration_for_run())
         claim["activity"].append("Agent review started.")
         save(claim)
         return claim
@@ -246,7 +339,7 @@ class RunPlan(BaseModel):
 
 
 class RunItemUpdate(BaseModel):
-    status: Literal["to_do", "in_progress", "done", "handler"]
+    status: Literal["to_do", "in_progress", "done", "handler", "stopped"]
 
 
 class ModelUsage(BaseModel):
@@ -269,6 +362,72 @@ class EvaluationStart(BaseModel):
     concurrency: int = Field(ge=1, le=25)
 
 
+class ImprovementEvaluationStart(BaseModel):
+    dataset: Literal["queue", "held_out"]
+    size: Literal["whole", "tiny"]
+    concurrency: int = Field(ge=1, le=25)
+    configuration_version: int = Field(ge=1)
+
+
+class ImprovementEstimate(BaseModel):
+    dataset: Literal["queue", "held_out"]
+    configuration_version: int = Field(ge=1)
+    count: int = Field(ge=1, le=3)
+
+
+class ImprovementClaimBudget(BaseModel):
+    action: Literal["reserve", "release"]
+    run_id: str
+    claim_id: str
+    configuration_version: int = Field(ge=1)
+
+
+class ImprovementConfigurationProposal(BaseModel):
+    instructions: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    reasoning_effort: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
+class ImprovementRecipeProposal(BaseModel):
+    recipe: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
+class ImprovementObjectives(BaseModel):
+    """Minimum acceptable held-out performance."""
+
+    accuracy: float = Field(ge=0, le=1)
+    grade: float = Field(ge=0, le=3)
+
+
+class ImprovementThresholds(BaseModel):
+    """Noise or regression tolerance for each tracked measure."""
+
+    accuracy: float = Field(ge=0, le=1)
+    grade: float = Field(ge=0, le=3)
+    cost_per_claim: float = Field(ge=0)
+    seconds_per_claim: float = Field(ge=0)
+
+
+class SettingUpdate(BaseModel):
+    approval_limit: float = Field(gt=0)
+    objectives: ImprovementObjectives
+    noise: ImprovementThresholds
+    tolerance: ImprovementThresholds
+    round_spend_limit: float = Field(gt=0)
+    evaluation_concurrency: int = Field(ge=1, le=25)
+
+
+class ClaimConfiguration(BaseModel):
+    configuration: dict
+
+
+class ImprovementDecision(BaseModel):
+    decision: Literal["approve", "reject"]
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 app = FastAPI(title="UnderCover")
 seed(reset=False)
 
@@ -281,6 +440,188 @@ def get_handler(email: Annotated[str, Depends(verify_supabase_token)]) -> dict:
     if row is None:
         raise HTTPException(403, "Your account is not an UnderCover handler")
     return json.loads(row["payload"])
+
+
+def approval_limit() -> float:
+    """Return the current payout approval limit setting."""
+    row = DB.execute("SELECT payload FROM improvement_settings WHERE id = 1").fetchone()
+    return (
+        json.loads(row["payload"])["approval_limit"]
+        if row
+        else COMPANY["payout_approval_limit"]
+    )
+
+
+def current_configuration() -> dict:
+    """Read the configuration version currently assigned to new runs."""
+    state = DB.execute(
+        "SELECT current_version FROM configuration_state WHERE id = 1"
+    ).fetchone()
+    version = state["current_version"] if state else 1
+    row = DB.execute(
+        "SELECT payload FROM configuration_versions WHERE version = ?", (version,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("The current configuration version is missing")
+    return json.loads(row["payload"])
+
+
+def configuration_for_run() -> dict:
+    """Apply the free-model override to a run's immutable configuration snapshot."""
+    configuration = current_configuration()
+    model_name = os.getenv("MODEL_NAME")
+    if model_name:
+        configuration = {
+            **configuration,
+            "model": model_name,
+            "reasoning_effort": "default",
+        }
+    return configuration
+
+
+def current_recipe() -> dict:
+    """Read the recipe version currently assigned to new rounds."""
+    state = DB.execute(
+        "SELECT current_version FROM recipe_state WHERE id = 1"
+    ).fetchone()
+    version = state["current_version"] if state else 1
+    row = DB.execute(
+        "SELECT payload FROM recipe_versions WHERE version = ?", (version,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("The current recipe version is missing")
+    return json.loads(row["payload"])
+
+
+@app.get("/api/recipes", operation_id="list_recipes")
+def list_recipes(handler: Annotated[dict, Depends(get_handler)]) -> dict:
+    """List immutable improver recipe versions with readable unified diffs."""
+    versions = [
+        json.loads(row["payload"])
+        for row in DB.execute("SELECT payload FROM recipe_versions ORDER BY version")
+    ]
+    for index, recipe in enumerate(versions):
+        previous = versions[index - 1]["recipe"].splitlines() if index else []
+        recipe["diff"] = "\n".join(
+            difflib.unified_diff(
+                previous,
+                recipe["recipe"].splitlines(),
+                fromfile=f"recipe-v{recipe['version'] - 1}",
+                tofile=f"recipe-v{recipe['version']}",
+                lineterm="",
+            )
+        )
+    return {"current_version": current_recipe()["version"], "versions": versions}
+
+
+def estimate_round_evaluation(
+    round_record: dict, dataset: str, configuration_version: int, count: int
+) -> dict:
+    """Estimate evaluation spend from historical model cost and allowed-model prices."""
+    config_row = DB.execute(
+        "SELECT payload FROM configuration_versions WHERE version = ?",
+        (configuration_version,),
+    ).fetchone()
+    if config_row is None:
+        raise HTTPException(404, "Configuration version not found")
+    configuration = json.loads(config_row["payload"])
+    models = json.loads(
+        (ROOT / "data" / "claim_agent_models.json").read_text(encoding="utf-8")
+    )
+    proposed_model = configuration["model"]
+    price = models.get(proposed_model)
+    if os.getenv("MODEL_NAME"):
+        price = {
+            "input_price_per_million": 0,
+            "output_price_per_million": 0,
+        }
+    if price is None:
+        raise HTTPException(422, "The configuration model is not allowed")
+    answer_count = DB.execute(
+        "SELECT COUNT(*) AS count FROM answer_key WHERE dataset = ?", (dataset,)
+    ).fetchone()
+    claim_count = answer_count["count"] if answer_count else 0
+    history = DB.execute(
+        "SELECT run_id, SUM(cost) AS cost, COUNT(DISTINCT claim_id) AS claims "
+        "FROM model_usage WHERE run_id IS NOT NULL GROUP BY run_id"
+    )
+    run_models = {
+        run["run_id"]: run.get("model")
+        for row in DB.execute("SELECT payload FROM runs")
+        if (run := json.loads(row["payload"]))
+    }
+    observed: dict[str, float] = {}
+    for row in history:
+        model_name = run_models.get(row["run_id"])
+        if model_name and row["claims"]:
+            observed[model_name] = max(
+                observed.get(model_name, 0), row["cost"] / row["claims"]
+            )
+    if proposed_model in observed:
+        per_claim = observed[proposed_model]
+    else:
+        current = current_configuration()["model"]
+        per_claim = observed.get(current, 0)
+        current_price = models.get(current, price)
+        input_ratio = price["input_price_per_million"] / max(
+            current_price["input_price_per_million"], 1e-9
+        )
+        output_ratio = price["output_price_per_million"] / max(
+            current_price["output_price_per_million"], 1e-9
+        )
+        per_claim *= max(input_ratio, output_ratio)
+    estimated = claim_count * per_claim * count
+    spent = improvement_round_cost(round_record)
+    round_record["cost"] = spent
+    reserved = sum(round_record.get("reservations", {}).values())
+    left = max(0, round_record["settings"]["round_spend_limit"] - spent - reserved)
+    return {
+        "claims_per_evaluation": claim_count,
+        "cost_per_claim": per_claim,
+        "estimated_cost": estimated,
+        "budget_left": left,
+        "affordable": estimated <= left,
+    }
+
+
+def read_improvement_round(round_id: str) -> dict | None:
+    """Load one durable improvement round."""
+    row = DB.execute(
+        "SELECT payload FROM improvement_rounds WHERE id = ?", (round_id,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("Improvement settings have not been seeded")
+    return json.loads(row["payload"]) if row else None
+
+
+def improvement_round_cost(round_record: dict) -> float:
+    """Sum the improver, claim-agent and judge spend for one round."""
+    run_ids = [item["run_id"] for item in round_record.get("evaluation_runs", [])]
+    usage = sum(
+        row["cost"]
+        for row in DB.execute("SELECT run_id, cost FROM model_usage")
+        if row["run_id"] == round_record["round_id"] or row["run_id"] in run_ids
+    )
+    judge_cost = sum(
+        json.loads(row["payload"]).get("judge_cost", 0)
+        for run_id in run_ids
+        for row in DB.execute(
+            "SELECT payload FROM evaluation_grades WHERE evaluation_id = ?",
+            (run_id,),
+        )
+    )
+    return float(usage) + judge_cost
+
+
+def save_improvement_round(round_record: dict) -> dict:
+    """Persist an improvement round snapshot with its current measured spend."""
+    round_record["cost"] = improvement_round_cost(round_record)
+    DB.execute(
+        "INSERT INTO improvement_rounds VALUES (?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+        (round_record["round_id"], json.dumps(round_record)),
+    )
+    return round_record
 
 
 @app.get("/api/health", operation_id="health")
@@ -324,9 +665,629 @@ def claim_detail(claim_id: str) -> dict:
 
 
 @app.get("/api/instructions", operation_id="get_instructions")
-def instructions() -> dict[str, str]:
+def instructions(handler: Annotated[dict, Depends(get_handler)]) -> dict[str, str]:
     """Read the claim worker instructions."""
     return {"claim_instructions": CLAIM_PROMPT}
+
+
+@app.get("/api/configuration/current", operation_id="get_current_configuration")
+def read_current_configuration(
+    handler: Annotated[dict, Depends(get_handler)],
+) -> dict:
+    """Read the current claim-agent configuration without evaluation scores."""
+    return current_configuration()
+
+
+@app.get("/api/configuration", operation_id="list_configurations")
+def list_configurations(handler: Annotated[dict, Depends(get_handler)]) -> dict:
+    """List configuration versions, their diffs and held-out evaluations."""
+    rows = list(
+        DB.execute("SELECT payload FROM configuration_versions ORDER BY version")
+    )
+    versions = [json.loads(row["payload"]) for row in rows]
+    runs = [
+        json.loads(row["payload"])
+        for row in DB.execute("SELECT payload FROM runs ORDER BY created_at")
+    ]
+    for index, version in enumerate(versions):
+        previous = versions[index - 1] if index else version
+        version["diff"] = "\n".join(
+            difflib.unified_diff(
+                previous["instructions"].splitlines(),
+                version["instructions"].splitlines(),
+                fromfile=f"version-{previous['version']}",
+                tofile=f"version-{version['version']}",
+                lineterm="",
+            )
+        )
+        version["held_out_scores"] = [
+            score_evaluation(run)["metrics"]
+            for run in runs
+            if run.get("run_type") == "evaluation"
+            and run.get("dataset") == "held_out"
+            and run.get("size") == "whole"
+            and run.get("round_id")
+            and run.get("configuration_version") == version["version"]
+        ]
+    return {
+        "current_version": current_configuration()["version"],
+        "versions": versions,
+    }
+
+
+@app.get("/api/settings", operation_id="get_settings")
+def read_settings(handler: Annotated[dict, Depends(get_handler)]) -> dict:
+    """Read current platform settings and the fixed claim-agent model catalog."""
+    row = DB.execute(
+        "SELECT payload, changed_by, changed_at FROM improvement_settings WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("Improvement settings have not been seeded")
+    settings = json.loads(row["payload"])
+    settings["changed_by"] = row["changed_by"]
+    settings["changed_at"] = row["changed_at"]
+    settings["models_allowed"] = json.loads(
+        (ROOT / "data" / "claim_agent_models.json").read_text(encoding="utf-8")
+    )
+    return settings
+
+
+@app.get("/api/settings/history", operation_id="list_setting_history")
+def list_setting_history(handler: Annotated[dict, Depends(get_handler)]) -> list[dict]:
+    """List setting changes with the handler and timestamp for each change."""
+    return [
+        {
+            "settings": json.loads(row["payload"]),
+            "changed_by": row["changed_by"],
+            "changed_at": row["changed_at"],
+        }
+        for row in DB.execute(
+            "SELECT payload, changed_by, changed_at FROM setting_history "
+            "ORDER BY changed_at DESC"
+        )
+    ]
+
+
+@app.put("/api/settings", operation_id="update_settings")
+def update_settings(
+    update: SettingUpdate, handler: Annotated[dict, Depends(get_handler)]
+) -> dict:
+    """Save improvement settings after a senior handler confirms the change."""
+    if not handler["can_approve_over_limit"]:
+        raise HTTPException(403, "Only a senior handler can change settings")
+    settings = update.model_dump()
+    changed_at = datetime.now(UTC).isoformat()
+    DB.execute(
+        "UPDATE improvement_settings SET payload = ?, changed_by = ?, changed_at = ? "
+        "WHERE id = 1",
+        (json.dumps(settings), handler["name"], changed_at),
+    )
+    DB.execute(
+        "INSERT INTO setting_history VALUES (?, ?, ?, ?)",
+        (str(uuid.uuid4()), json.dumps(settings), handler["name"], changed_at),
+    )
+    return {**settings, "changed_by": handler["name"], "changed_at": changed_at}
+
+
+@app.get("/api/improvements", operation_id="list_improvements")
+def list_improvements(handler: Annotated[dict, Depends(get_handler)]) -> list[dict]:
+    """List saved improvement rounds newest first."""
+    return [
+        json.loads(row["payload"])
+        for row in sorted(
+            DB.execute("SELECT payload FROM improvement_rounds"),
+            key=lambda item: json.loads(item["payload"]).get("created_at", ""),
+            reverse=True,
+        )
+    ]
+
+
+@app.get("/api/recipes/current", operation_id="get_current_recipe")
+def read_current_recipe() -> dict:
+    """Read the current improver recipe for the agent service."""
+    return current_recipe()
+
+
+@app.post("/api/improvements/stop-interrupted", operation_id="stop_interrupted_rounds")
+def stop_interrupted_rounds() -> dict[str, int]:
+    """Close rounds left active by an agent service restart."""
+    count = 0
+    for record in list_improvement_records():
+        if record.get("status") in ("starting", "working", "evaluating", "stopping"):
+            record["status"] = (
+                "complete" if record.get("verdict_reached") else "stopped"
+            )
+            record["stop_requested"] = not record.get("verdict_reached", False)
+            save_improvement_round(record)
+            count += 1
+    return {"stopped": count}
+
+
+@app.get("/api/improvements/{round_id}", operation_id="get_improvement")
+def get_improvement(
+    round_id: str, handler: Annotated[dict, Depends(get_handler)]
+) -> dict:
+    """Read one improvement round and its current proposal."""
+    round_record = read_improvement_round(round_id)
+    if round_record is None:
+        raise HTTPException(404, "Improvement round not found")
+    return round_record
+
+
+@app.post("/api/improvements/start", operation_id="start_improvement")
+def start_improvement(handler: Annotated[dict, Depends(get_handler)]) -> dict:
+    """Start a round using the signed-in senior handler's frozen settings."""
+    if not handler["can_approve_over_limit"]:
+        raise HTTPException(403, "Only a senior handler can start an improvement round")
+    open_rounds = [
+        json.loads(row["payload"])
+        for row in DB.execute("SELECT payload FROM improvement_rounds")
+        if json.loads(row["payload"]).get("status")
+        not in ("complete", "stopped", "failed")
+    ]
+    if open_rounds:
+        raise HTTPException(
+            409, f"Improvement round {open_rounds[-1]['round_id']} is open"
+        )
+    active_run = next(
+        (
+            json.loads(row["payload"])
+            for row in DB.execute("SELECT payload FROM runs")
+            if json.loads(row["payload"]).get("status") == "in_progress"
+        ),
+        None,
+    )
+    if active_run:
+        raise HTTPException(409, "A dispatch or evaluation is already running")
+    settings_row = DB.execute(
+        "SELECT payload FROM improvement_settings WHERE id = 1"
+    ).fetchone()
+    if settings_row is None:
+        raise RuntimeError("Improvement settings have not been seeded")
+    record = {
+        "round_id": str(uuid.uuid4()),
+        "thread_id": str(uuid.uuid4()),
+        "status": "starting",
+        "stage": "baseline",
+        "created_at": datetime.now(UTC).isoformat(),
+        "started_by": handler["name"],
+        "configuration_version": current_configuration()["version"],
+        "recipe_version": current_recipe()["version"],
+        "settings": json.loads(settings_row["payload"]),
+        "proposal": None,
+        "cost": 0.0,
+        "history": [],
+    }
+    save_improvement_round(record)
+    agent_url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
+    try:
+        response = httpx.post(
+            f"{agent_url.rstrip('/')}/improvements/start", json=record, timeout=30
+        )
+    except httpx.HTTPError as error:
+        record.update(status="failed", error="The agent service is unavailable")
+        save_improvement_round(record)
+        raise HTTPException(503, record["error"]) from error
+    if response.status_code == HTTPStatus.CONFLICT:
+        record.update(status="failed", error="Another run is active")
+        save_improvement_round(record)
+        raise HTTPException(409, response.json().get("detail", "Another run is active"))
+    if response.is_error:
+        raise HTTPException(502, "The agent service could not start the round")
+    return record
+
+
+@app.post("/api/improvements/{round_id}/state", operation_id="save_improvement_state")
+def save_improvement_state(round_id: str, update: dict) -> dict:
+    """Save service progress unless a handler has stopped this round."""
+    record = read_improvement_round(round_id)
+    if record is None:
+        raise HTTPException(404, "Improvement round not found")
+    if record.get("stop_requested") or record.get("status") in ("stopped", "stopping"):
+        terminal_status = update.get("status")
+        if terminal_status in ("stopped", "complete"):
+            record["status"] = (
+                "complete"
+                if terminal_status == "complete" and record.get("verdict_reached")
+                else "stopped"
+            )
+            record["updated_at"] = datetime.now(UTC).isoformat()
+            return save_improvement_round(record)
+        raise HTTPException(409, "This improvement round has been stopped")
+    record.update(update)
+    record["updated_at"] = datetime.now(UTC).isoformat()
+    return save_improvement_round(record)
+
+
+@app.post(
+    "/api/improvements/{round_id}/decision", operation_id="decide_improvement_proposal"
+)
+def decide_improvement_proposal(
+    round_id: str,
+    decision: ImprovementDecision,
+    handler: Annotated[dict, Depends(get_handler)],
+) -> dict:
+    """Approve or reject a pending round proposal as a senior handler."""
+    if not handler["can_approve_over_limit"]:
+        raise HTTPException(
+            403, "Only a senior handler can review improvement proposals"
+        )
+    record = read_improvement_round(round_id)
+    if record is None:
+        raise HTTPException(404, "Improvement round not found")
+    if record.get("status") not in ("awaiting_approval", "awaiting_recipe_approval"):
+        raise HTTPException(409, "This round has no proposal waiting for review")
+    agent_url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
+    try:
+        response = httpx.post(
+            f"{agent_url.rstrip('/')}/improvements/{round_id}/resume",
+            json={**decision.model_dump(), "handler": handler["name"]},
+            timeout=30,
+        )
+    except httpx.HTTPError as error:
+        raise HTTPException(503, "The agent service is unavailable") from error
+    if response.status_code == HTTPStatus.CONFLICT:
+        raise HTTPException(409, response.json().get("detail", "Another run is active"))
+    if response.is_error:
+        raise HTTPException(502, "The agent service could not resume the round")
+    return response.json()
+
+
+@app.post("/api/improvements/{round_id}/stop", operation_id="stop_improvement")
+def stop_improvement(
+    round_id: str, handler: Annotated[dict, Depends(get_handler)]
+) -> dict:
+    """Stop an open round and prevent later writes from its service thread."""
+    if not handler["can_approve_over_limit"]:
+        raise HTTPException(403, "Only a senior handler can stop an improvement round")
+    record = read_improvement_round(round_id)
+    if record is None:
+        raise HTTPException(404, "Improvement round not found")
+    if record.get("status") in ("complete", "stopped", "failed"):
+        raise HTTPException(409, "This improvement round is already closed")
+    record.update(status="stopping", stop_requested=True)
+    record.setdefault("history", []).append(
+        {
+            "type": "stopped",
+            "handler": handler["name"],
+            "at": datetime.now(UTC).isoformat(),
+        }
+    )
+    save_improvement_round(record)
+    agent_url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
+    with suppress(httpx.HTTPError):
+        httpx.post(f"{agent_url.rstrip('/')}/improvements/{round_id}/stop", timeout=10)
+    return record
+
+
+@app.post(
+    "/api/improvements/{round_id}/configuration",
+    operation_id="approve_configuration_version",
+)
+def save_approved_configuration(
+    round_id: str, proposal: ImprovementConfigurationProposal
+) -> dict:
+    """Create an immutable candidate configuration after handler approval."""
+    record = read_improvement_round(round_id)
+    if record is None or record.get("stop_requested"):
+        raise HTTPException(409, "This improvement round is stopped or missing")
+    if not any(
+        item.get("type") == "approve" for item in record.get("history", [])[-1:]
+    ):
+        raise HTTPException(409, "A handler must approve this proposal first")
+    models = json.loads(
+        (ROOT / "data" / "claim_agent_models.json").read_text(encoding="utf-8")
+    )
+    model_name = proposal.model
+    reasoning_effort = proposal.reasoning_effort
+    if os.getenv("MODEL_NAME"):
+        models = {
+            os.environ["MODEL_NAME"]: {
+                "reasoning_efforts": ["default"],
+                "input_price_per_million": 0,
+                "output_price_per_million": 0,
+            }
+        }
+    if reasoning_effort not in models.get(model_name, {}).get("reasoning_efforts", []):
+        raise HTTPException(
+            422, "The proposed model or reasoning effort is not allowed"
+        )
+    version = (
+        max(
+            (
+                row["version"]
+                for row in DB.execute("SELECT version FROM configuration_versions")
+            ),
+            default=0,
+        )
+        + 1
+    )
+    approved_by = record.get("review_handler", record["started_by"])
+    configuration = {
+        "version": version,
+        "instructions": proposal.instructions,
+        "model": model_name,
+        "reasoning_effort": reasoning_effort,
+        "reason": proposal.reason,
+        "proposed_by": "UnderCover Improver",
+        "approved_by": approved_by,
+        "approved_at": datetime.now(UTC).isoformat(),
+        "round_id": round_id,
+    }
+    DB.execute(
+        "INSERT INTO configuration_versions VALUES (?, ?)",
+        (version, json.dumps(configuration)),
+    )
+    record.update(tried_version=version, candidate_configuration=configuration)
+    save_improvement_round(record)
+    return configuration
+
+
+@app.post("/api/improvements/{round_id}/recipe", operation_id="approve_recipe_version")
+def save_approved_recipe(round_id: str, proposal: ImprovementRecipeProposal) -> dict:
+    """Create an immutable recipe version after handler approval."""
+    record = read_improvement_round(round_id)
+    if record is None or record.get("stop_requested"):
+        raise HTTPException(409, "This improvement round is stopped or missing")
+    if not any(
+        item.get("type") == "approve" for item in record.get("history", [])[-1:]
+    ):
+        raise HTTPException(409, "A handler must approve this proposal first")
+    recipe = proposal.recipe
+    reason = proposal.reason
+    version = (
+        max(
+            (
+                row["version"]
+                for row in DB.execute("SELECT version FROM recipe_versions")
+            ),
+            default=0,
+        )
+        + 1
+    )
+    recipe_record = {
+        "version": version,
+        "recipe": recipe,
+        "reason": reason,
+        "proposed_by": "UnderCover Improver",
+        "approved_by": record.get("review_handler", record["started_by"]),
+        "approved_at": datetime.now(UTC).isoformat(),
+        "round_id": round_id,
+    }
+    DB.execute(
+        "INSERT INTO recipe_versions VALUES (?, ?)",
+        (version, json.dumps(recipe_record)),
+    )
+    DB.execute("UPDATE recipe_state SET current_version = ? WHERE id = 1", (version,))
+    record["recipe_version_proposed"] = version
+    save_improvement_round(record)
+    return recipe_record
+
+
+@app.post(
+    "/api/improvements/{round_id}/evaluations", operation_id="create_round_evaluation"
+)
+def create_round_evaluation(round_id: str, request: ImprovementEvaluationStart) -> dict:
+    """Create an isolated round evaluation pinned to its candidate version."""
+    record = read_improvement_round(round_id)
+    if record is None or record.get("stop_requested"):
+        raise HTTPException(409, "This improvement round is stopped or missing")
+    row = DB.execute(
+        "SELECT payload FROM configuration_versions WHERE version = ?",
+        (request.configuration_version,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Configuration version not found")
+    config = json.loads(row["payload"])
+    estimate = estimate_round_evaluation(
+        record, request.dataset, request.configuration_version, 1
+    )
+    if not estimate["affordable"]:
+        raise HTTPException(
+            409,
+            "Evaluation estimate "
+            f"${estimate['estimated_cost']:.2f} exceeds the "
+            f"${estimate['budget_left']:.2f} round budget remaining",
+        )
+    result = create_evaluation_for_configuration(
+        EvaluationStart(
+            dataset=request.dataset,
+            size=request.size,
+            concurrency=request.concurrency,
+        ),
+        config,
+    )
+    run = get_run(result["run_id"])
+    if run is None:
+        raise HTTPException(500, "The evaluation run could not be loaded")
+    run["round_id"] = round_id
+    save_run(run)
+    record.setdefault("evaluation_runs", []).append(
+        {
+            "dataset": request.dataset,
+            "run_id": result["run_id"],
+            "version": request.configuration_version,
+        }
+    )
+    record["stage"] = "evaluating"
+    save_improvement_round(record)
+    return result
+
+
+@app.post(
+    "/api/improvements/{round_id}/estimate", operation_id="estimate_round_evaluations"
+)
+def estimate_improvement_evaluations(
+    round_id: str, request: ImprovementEstimate
+) -> dict:
+    """Estimate evaluation cost against the round's frozen spend limit."""
+    record = read_improvement_round(round_id)
+    if record is None or record.get("stop_requested"):
+        raise HTTPException(409, "This improvement round is stopped or missing")
+    return estimate_round_evaluation(
+        record, request.dataset, request.configuration_version, request.count
+    )
+
+
+@app.post(
+    "/api/improvements/{round_id}/claim-budget",
+    operation_id="reserve_improvement_claim_budget",
+)
+def reserve_improvement_claim_budget(
+    round_id: str, request: ImprovementClaimBudget
+) -> dict:
+    """Reserve one evaluation claim's estimated spend before model work starts."""
+    with DB_LOCK:
+        record = read_improvement_round(round_id)
+        run = get_run(request.run_id)
+        if record is None:
+            raise HTTPException(409, "This improvement round is stopped or missing")
+        if run is None or run.get("round_id") != round_id:
+            raise HTTPException(404, "Evaluation run is not part of this round")
+        reservations = record.setdefault("reservations", {})
+        if request.action == "release":
+            reservations.pop(request.claim_id, None)
+            save_improvement_round(record)
+            return {
+                "allowed": True,
+                "budget_left": estimate_round_evaluation(
+                    record, run["dataset"], request.configuration_version, 1
+                )["budget_left"],
+            }
+        if record.get("stop_requested"):
+            raise HTTPException(409, "This improvement round has been stopped")
+        if request.claim_id in reservations:
+            return {
+                "allowed": True,
+                "budget_left": estimate_round_evaluation(
+                    record, run["dataset"], request.configuration_version, 1
+                )["budget_left"],
+            }
+        estimate = estimate_round_evaluation(
+            record, run["dataset"], request.configuration_version, 1
+        )
+        if estimate["cost_per_claim"] > estimate["budget_left"]:
+            return {"allowed": False, "budget_left": estimate["budget_left"]}
+        reservations[request.claim_id] = estimate["cost_per_claim"]
+        save_improvement_round(record)
+        return {
+            "allowed": True,
+            "budget_left": estimate_round_evaluation(
+                record, run["dataset"], request.configuration_version, 1
+            )["budget_left"],
+        }
+
+
+@app.post(
+    "/api/improvements/{round_id}/verdict", operation_id="record_improvement_verdict"
+)
+def record_improvement_verdict(round_id: str, verdict: dict) -> dict:
+    """Persist a completed trial verdict and promote kept versions."""
+    record = read_improvement_round(round_id)
+    if record is None or record.get("stop_requested"):
+        raise HTTPException(409, "This improvement round is stopped or missing")
+    version = verdict.get("version")
+    if not isinstance(version, int):
+        raise HTTPException(422, "A tested configuration version is required")
+    if verdict.get("kept"):
+        DB.execute(
+            "UPDATE configuration_state SET current_version = ? WHERE id = 1",
+            (version,),
+        )
+    record.update(verdict, verdict_reached=True, status="working")
+    save_improvement_round(record)
+    return record
+
+
+@app.post(
+    "/api/improvements/{round_id}/context", operation_id="read_improvement_context"
+)
+def read_improvement_context(round_id: str) -> dict:
+    """Return evaluation-set learning context and held-out measures only."""
+    record = read_improvement_round(round_id)
+    if record is None:
+        raise HTTPException(404, "Improvement round not found")
+    runs = [
+        json.loads(row["payload"])
+        for row in DB.execute("SELECT payload FROM runs")
+        if json.loads(row["payload"]).get("run_type") == "evaluation"
+    ]
+    current_version = current_configuration()["version"]
+    matching = [
+        run
+        for run in runs
+        if run.get("configuration_version") == current_version
+        and run.get("size") == "whole"
+        and run.get("status") == "complete"
+    ]
+    latest_evaluation = max(
+        (run for run in matching if run.get("dataset") == "queue"),
+        key=lambda run: run.get("created_at", ""),
+        default=None,
+    )
+    held_out_scores = [
+        score_evaluation(run)["metrics"]
+        for run in sorted(
+            (run for run in matching if run.get("dataset") == "held_out"),
+            key=lambda run: run.get("created_at", ""),
+        )
+    ]
+    learning_claims = []
+    if latest_evaluation:
+        comparisons = score_evaluation(latest_evaluation)["claims"]
+        misses = [item for item in comparisons if not item["accuracy"]]
+        correct = sorted(
+            (item for item in comparisons if item["accuracy"]),
+            key=lambda item: (
+                item["grade"] is None,
+                item["grade"] if item["grade"] is not None else 4,
+            ),
+        )[:5]
+        for item in [*misses, *correct]:
+            learning_claims.append(
+                {
+                    "claim": item["claim"],
+                    "agent": item["agent"],
+                    "handler": item["handler"],
+                    "accuracy": item["accuracy"],
+                    "grade": item["grade"],
+                    "letter": item["letter"],
+                    "same_grounds": item["same_grounds"],
+                    "same_section": item["same_section"],
+                }
+            )
+    settings = record["settings"]
+    earlier_rounds = [
+        item for item in list_improvement_records() if item["round_id"] != round_id
+    ]
+    return {
+        "current_configuration": current_configuration(),
+        "evaluation_scores": score_evaluation(latest_evaluation)["metrics"]
+        if latest_evaluation
+        else None,
+        "evaluation_set": learning_claims,
+        "held_out_scores": held_out_scores,
+        "earlier_rounds": earlier_rounds,
+        "objectives": settings["objectives"],
+        "noise": settings["noise"],
+        "tolerance": settings["tolerance"],
+        "rule": (
+            "Keep a version when it meets both objectives, improves at least one "
+            "measure beyond noise, and worsens no measure beyond tolerance."
+        ),
+        "budget_left": max(0, settings["round_spend_limit"] - record.get("cost", 0)),
+        "models_allowed": json.loads(
+            (ROOT / "data" / "claim_agent_models.json").read_text(encoding="utf-8")
+        ),
+    }
+
+
+def list_improvement_records() -> list[dict]:
+    """Return stored round payloads for service and context assembly."""
+    return [
+        json.loads(row["payload"])
+        for row in DB.execute("SELECT payload FROM improvement_rounds")
+    ]
 
 
 @app.post("/api/payout", operation_id="calculate_payout")
@@ -340,7 +1301,7 @@ def calculate_payout(request: PayoutRequest) -> dict:
             request.benefit,
             request.lines,
             request.paid_by_others,
-            COMPANY["payout_approval_limit"],
+            approval_limit(),
         )
     )
 
@@ -349,6 +1310,21 @@ def calculate_payout(request: PayoutRequest) -> dict:
 def start_claim(claim_id: str) -> dict:
     """Move a waiting claim into agent review."""
     return begin_review(claim_id)
+
+
+@app.post(
+    "/api/claims/{claim_id}/configuration",
+    operation_id="set_claim_configuration",
+)
+def set_claim_configuration(claim_id: str, entry: ClaimConfiguration) -> dict:
+    """Attach the run's frozen configuration to a claim thread once."""
+    with CLAIM_LOCK:
+        claim = get_claim(claim_id)
+        if claim["status"] != "in_progress":
+            raise HTTPException(409, "Claim is not in progress")
+        claim["configuration"] = entry.configuration
+        save(claim)
+        return claim
 
 
 @app.post("/api/claims/{claim_id}/work", operation_id="work_claim")
@@ -405,10 +1381,11 @@ def record_decision(claim_id: str, decision: Decision) -> dict:
         if decision.decision != "approve" and decision.payout != 0:
             raise HTTPException(422, "Only approved claims can have a payout")
         claim["decision"] = decision.model_dump()
+        claim["approval_limit"] = approval_limit()
         claim["status"] = (
             "waiting_for_signoff"
             if decision.decision == "approve"
-            and decision.payout > COMPANY["payout_approval_limit"]
+            and decision.payout > claim["approval_limit"]
             else "in_progress"
             if decision.decision == "approve"
             else "decided"
@@ -434,7 +1411,8 @@ def sign_off(
         if claim["status"] != "waiting_for_signoff":
             raise HTTPException(409, "Claim does not need sign-off")
         if (
-            claim["decision"]["payout"] > COMPANY["payout_approval_limit"]
+            claim["decision"]["payout"]
+            > claim.get("approval_limit", COMPANY["payout_approval_limit"])
             and not handler["can_approve_over_limit"]
         ):
             raise HTTPException(403, "Only a senior handler can sign off this payout")
@@ -475,7 +1453,8 @@ def pay_claim(
         if not decision or decision["decision"] != "approve":
             raise HTTPException(409, "Only approved claims can be paid")
         if (
-            decision["payout"] > COMPANY["payout_approval_limit"]
+            decision["payout"]
+            > claim.get("approval_limit", COMPANY["payout_approval_limit"])
             and not claim["signed_off"]
         ):
             raise HTTPException(409, "Handler sign-off is required")
@@ -585,13 +1564,16 @@ def create_run(plan: RunPlan) -> dict:
     if any(json.loads(row["payload"]).get("status") == "in_progress" for row in active):
         raise HTTPException(409, "A run is already in progress")
     run_id = str(uuid.uuid4())
+    configuration = configuration_for_run()
     RUNS[run_id] = {
         "run_id": run_id,
         "created_at": datetime.now(UTC).isoformat(),
         "status": "in_progress",
         "concurrency": plan.concurrency,
-        "model": os.getenv("MODEL_NAME") or "openai/gpt-6-luna",
-        "reasoning_effort": None if os.getenv("MODEL_NAME") else "low",
+        "configuration_version": configuration["version"],
+        "configuration": configuration,
+        "model": configuration["model"],
+        "reasoning_effort": configuration["reasoning_effort"],
         "items": [
             {
                 "claim_id": item.claim_id,
@@ -604,6 +1586,15 @@ def create_run(plan: RunPlan) -> dict:
     }
     save_run(RUNS[run_id])
     return RUNS[run_id]
+
+
+@app.get("/api/runs/{run_id}", operation_id="get_run")
+def read_run(run_id: str) -> dict:
+    """Read one saved run and its configuration snapshot."""
+    run = RUNS.get(run_id) or get_run(run_id)
+    if run is None:
+        raise HTTPException(404, "Run not found")
+    return run
 
 
 @app.post("/api/runs/{run_id}/items/{claim_id}", operation_id="update_run_item")
@@ -626,7 +1617,13 @@ def complete_run(run_id: str, summary: Progress) -> dict:
     run = RUNS.get(run_id) or get_run(run_id)
     if run is None:
         raise HTTPException(404, "Run not found")
-    run["status"] = "complete"
+    if run.get("run_type") == "evaluation":
+        grade_evaluation(run_id)
+    run["status"] = (
+        "stopped"
+        if any(item["status"] == "stopped" for item in run["items"])
+        else "complete"
+    )
     run["summary"] = summary.message
     run["completed_at"] = datetime.now(UTC).isoformat()
     run["run_seconds"] = max(
@@ -638,6 +1635,85 @@ def complete_run(run_id: str, summary: Progress) -> dict:
     )
     save_run(run)
     return run
+
+
+def grade_evaluation(evaluation_id: str) -> None:
+    """Save explanation grades for an evaluation without exposing its answer key."""
+    existing = DB.execute(
+        "SELECT claim_id FROM evaluation_grades WHERE evaluation_id = ? LIMIT 1",
+        (evaluation_id,),
+    ).fetchone()
+    if existing:
+        return
+    rows = list(
+        DB.execute(
+            "SELECT claim_id, answer FROM evaluation_answers WHERE evaluation_id = ?",
+            (evaluation_id,),
+        )
+    )
+    pending = []
+    for row in rows:
+        handler_answer = json.loads(row["answer"])
+        claim = get_claim(row["claim_id"])
+        decision = claim.get("decision")
+        if not decision:
+            grade = {
+                "grade": 0.0,
+                "letter": "F",
+                "grade_probabilities": {},
+                "same_grounds": None,
+                "same_section": None,
+                "judge_cost": 0.0,
+                "graded": True,
+            }
+        elif os.getenv("MODEL_NAME") or not os.getenv("OPENROUTER_API_KEY"):
+            grade = {"grade": None, "letter": None, "judge_cost": 0.0, "graded": False}
+        else:
+            pending.append(
+                (
+                    row["claim_id"],
+                    {
+                        "decision": decision["decision"],
+                        "rationale": decision["reason"],
+                    },
+                    {
+                        "decision": handler_answer["decision"],
+                        "reason": handler_answer.get("reason", ""),
+                        "reference": handler_answer.get("reference", ""),
+                    },
+                )
+            )
+            continue
+        DB.execute(
+            "INSERT INTO evaluation_grades VALUES (?, ?, ?)",
+            (evaluation_id, row["claim_id"], json.dumps(grade)),
+        )
+
+    if pending:
+
+        def evaluate(item: tuple[str, dict, dict]) -> tuple[str, dict | None]:
+            claim_id, agent_answer, handler_answer = item
+            try:
+                return claim_id, judge.grade_claim(agent_answer, handler_answer)
+            except Exception:
+                return claim_id, None
+
+        with ThreadPoolExecutor(max_workers=min(25, len(pending))) as pool:
+            for claim_id, judge_result in pool.map(evaluate, pending):
+                grade_payload = judge_result
+                if grade_payload is None:
+                    grade_payload = {
+                        "grade": None,
+                        "letter": None,
+                        "judge_cost": 0.0,
+                        "graded": False,
+                    }
+                else:
+                    grade_payload["graded"] = True
+                DB.execute(
+                    "INSERT INTO evaluation_grades VALUES (?, ?, ?)",
+                    (evaluation_id, claim_id, json.dumps(grade_payload)),
+                )
 
 
 @app.post("/api/runs/stop-active", operation_id="stop_active_runs")
@@ -656,6 +1732,13 @@ def stop_active_runs() -> dict[str, int]:
 @app.post("/api/evaluations/create", operation_id="create_evaluation")
 def create_evaluation(request: EvaluationStart) -> dict:
     """Create isolated claim copies and store their answer key separately."""
+    return create_evaluation_for_configuration(request, configuration_for_run())
+
+
+def create_evaluation_for_configuration(
+    request: EvaluationStart, configuration: dict
+) -> dict:
+    """Create evaluation copies pinned to a supplied immutable configuration."""
     if any(
         json.loads(row["payload"]).get("status") == "in_progress"
         for row in DB.execute("SELECT payload FROM runs")
@@ -712,11 +1795,13 @@ def create_evaluation(request: EvaluationStart) -> dict:
         "created_at": datetime.now(UTC).isoformat(),
         "status": "in_progress",
         "run_type": "evaluation",
+        "configuration_version": configuration["version"],
+        "configuration": configuration,
         "dataset": request.dataset,
         "size": request.size,
         "concurrency": request.concurrency,
-        "model": os.getenv("MODEL_NAME") or "openai/gpt-6-luna",
-        "reasoning_effort": None if os.getenv("MODEL_NAME") else "low",
+        "model": configuration["model"],
+        "reasoning_effort": configuration["reasoning_effort"],
         "items": [
             {
                 "claim_id": copy["claim_id"],
@@ -791,6 +1876,23 @@ def score_evaluation(run: dict) -> dict:
     for row in rows:
         expected = json.loads(row["answer"])
         claim = get_claim(row["claim_id"])
+        grade_row = DB.execute(
+            "SELECT payload FROM evaluation_grades WHERE evaluation_id = ? "
+            "AND claim_id = ?",
+            (run["run_id"], row["claim_id"]),
+        ).fetchone()
+        grade = (
+            json.loads(grade_row["payload"])
+            if grade_row
+            else {
+                "grade": None,
+                "letter": None,
+                "same_grounds": None,
+                "same_section": None,
+                "judge_cost": 0.0,
+                "graded": False,
+            }
+        )
         actual = claim.get("decision") or {
             "decision": "refer",
             "payout": 0,
@@ -820,6 +1922,12 @@ def score_evaluation(run: dict) -> dict:
                 "accuracy": same_decision
                 and (same_amount if actual["decision"] == "approve" else True),
                 "mistake_cost": mistake_cost,
+                "grade": grade["grade"],
+                "letter": grade["letter"],
+                "same_grounds": grade.get("same_grounds"),
+                "same_section": grade.get("same_section"),
+                "grade_probabilities": grade.get("grade_probabilities", {}),
+                "graded": grade.get("graded", False),
             }
         )
     count = len(comparisons)
@@ -838,6 +1946,19 @@ def score_evaluation(run: dict) -> dict:
         if count
         else 0,
         "cost_of_mistakes": sum(item["mistake_cost"] for item in comparisons),
+        "grade": (
+            sum(item["grade"] for item in comparisons if item["grade"] is not None)
+            / sum(item["grade"] is not None for item in comparisons)
+            if any(item["grade"] is not None for item in comparisons)
+            else None
+        ),
+        "judge_cost": sum(
+            json.loads(row["payload"])["judge_cost"]
+            for row in DB.execute(
+                "SELECT payload FROM evaluation_grades WHERE evaluation_id = ?",
+                (run["run_id"],),
+            )
+        ),
         "straight_through": sum(
             item["agent"]["decision"] != "refer" for item in comparisons
         )

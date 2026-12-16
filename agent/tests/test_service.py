@@ -1,5 +1,7 @@
 """Tests for the agent service boundary."""
 
+from types import SimpleNamespace
+
 import httpx
 from fastapi.testclient import TestClient
 
@@ -40,14 +42,14 @@ def test_agent_service_reads_thread_and_returns_backend_errors(monkeypatch):
     calls = []
     monkeypatch.setattr(service.httpx, "Client", lambda **kwargs: Client())
 
-    def stub_model():
+    def stub_model(_configuration=None):
         return object()
 
     monkeypatch.setattr(service.agent, "model", stub_model)
     monkeypatch.setattr(
         service.agent,
         "work_claim",
-        lambda claim_id, llm, thread_id: calls.append(thread_id) or "ok",
+        lambda claim_id, llm, thread_id, **_kwargs: calls.append(thread_id) or "ok",
     )
     assert service.run_thread("CLM-1001") == "ok"
     assert calls == ["thread-1"]
@@ -143,3 +145,141 @@ def test_evaluation_copy_creation_allows_remote_database_latency(monkeypatch):
     }
     assert calls[-2]["timeout"] == 60
     service.RUN_ACTIVE["value"] = False
+
+
+def test_improvement_service_starts_and_releases_the_shared_run_lock(monkeypatch):
+    service.RUN_ACTIVE["value"] = False
+    service.RUN_KIND["value"] = ""
+    threads = []
+
+    class BackgroundThread:
+        def __init__(self, target, args, daemon):
+            self.target = target
+            self.args = args
+            self.daemon = daemon
+
+        def start(self):
+            threads.append((self.target, self.args))
+
+    monkeypatch.setattr(service.threading, "Thread", BackgroundThread)
+    client = TestClient(service.app)
+    started = client.post("/improvements/start", json={"round_id": "round-1"})
+    assert started.status_code == 200
+    assert started.json()["status"] == "in_progress"
+    assert client.post("/dispatch", json={"concurrency": 2}).status_code == 409
+    calls = []
+    monkeypatch.setattr(service.improver, "run_round", calls.append)
+    threads[0][0](*threads[0][1])
+    assert calls == ["round-1"]
+    assert service.RUN_ACTIVE["value"] is False
+
+
+def test_improvement_service_rejects_conflicts_and_records_failed_round(monkeypatch):
+    service.RUN_ACTIVE["value"] = True
+    service.RUN_KIND["value"] = "evaluation"
+    response = TestClient(service.app).post(
+        "/improvements/start", json={"round_id": "round-2"}
+    )
+    assert response.status_code == 409
+    assert "evaluation" in response.json()["detail"]
+
+    service.RUN_ACTIVE["value"] = False
+    states = []
+
+    class Backend:
+        def __init__(self, _round_id):
+            pass
+
+        def get_round(self):
+            return {"status": "working"}
+
+        def save_state(self, state):
+            states.append(state)
+            return state
+
+    monkeypatch.setattr(service, "ImproverBackend", Backend)
+    monkeypatch.setattr(
+        service.improver,
+        "run_round",
+        lambda _round_id: (_ for _ in ()).throw(RuntimeError("stub failure")),
+    )
+    service.run_improvement("round-2")
+    assert states == [{"status": "failed", "error": "stub failure"}]
+    assert service.RUN_ACTIVE["value"] is False
+
+
+def test_improvement_service_records_review_before_resuming(monkeypatch):
+    service.RUN_ACTIVE["value"] = False
+    service.RUN_KIND["value"] = ""
+    states = []
+    calls = []
+
+    class Backend:
+        def __init__(self, _round_id):
+            pass
+
+        def get_round(self):
+            return {"status": "awaiting_approval", "history": []}
+
+        def save_state(self, state):
+            states.append(state)
+            return state
+
+    class BackgroundThread:
+        def __init__(self, target, args, daemon):
+            self.target = target
+            self.args = args
+            self.daemon = daemon
+
+        def start(self):
+            calls.append((self.target, self.args))
+
+    monkeypatch.setattr(service, "ImproverBackend", Backend)
+    monkeypatch.setattr(service.threading, "Thread", BackgroundThread)
+    monkeypatch.setattr(
+        service.improver,
+        "resume_round",
+        lambda round_id, decision, reason: calls.append((round_id, decision, reason)),
+    )
+    response = TestClient(service.app).post(
+        "/improvements/round-3/resume",
+        json={
+            "decision": "reject",
+            "reason": "Try a narrower rule.",
+            "handler": "Dana",
+        },
+    )
+    assert response.status_code == 200
+    assert states[0]["review_handler"] == "Dana"
+    assert states[0]["history"][0]["reason"] == "Try a narrower rule."
+    target, args = calls[0]
+    target(*args)
+    assert calls[1] == ("round-3", "reject", "Try a narrower rule.")
+    assert service.RUN_ACTIVE["value"] is False
+
+
+def test_improvement_service_stop_ack_and_startup_recovery(monkeypatch):
+    service.RUN_ACTIVE["value"] = False
+    assert TestClient(service.app).post("/improvements/round-4/stop").json() == {
+        "round_id": "round-4",
+        "status": "stopping",
+    }
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def post(self, path):
+            calls.append(path)
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(service.httpx, "Client", Client)
+    service.stop_interrupted_runs()
+    assert calls[1:] == ["/api/runs/stop-active", "/api/improvements/stop-interrupted"]

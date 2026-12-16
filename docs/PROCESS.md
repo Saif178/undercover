@@ -8,6 +8,8 @@
 - TypeScript: ESLint, Prettier, tsc, and vitest with 80% coverage
 - Playwright end-to-end tests
 
+The Improve build adds versioned agent configuration and recipes, a backend judge, Supabase password sign-in, settings and round APIs, and a durable improver service. Automated tests use stand-ins for the model, judge, Auth provider and agent service; `npm run check` must pass with `.env` absent. The live round and N=25 dispatch workflow is separate from automated checks and runs only after one `npm run seed` with the default model. Seed clears local operational and evaluation history and restores configuration and recipe version 1.
+
 The pre-commit hook runs the format, lint, type and unit test checks on every commit.
 
 ## Planning

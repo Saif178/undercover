@@ -68,6 +68,15 @@ class ClaimState(TypedDict, total=False):
     evaluation: bool
 
 
+class WorkContext(TypedDict, total=False):
+    """Run identifiers and frozen configuration for one claim worker."""
+
+    run_id: str | None
+    evaluation: bool
+    configuration: dict
+    round_id: str | None
+
+
 class CheckpointerFactory:
     """Build per-thread savers on a bounded process-wide connection pool."""
 
@@ -201,18 +210,28 @@ def calculate_payout(
     return response.text
 
 
-def model() -> ChatOpenAI:
+def model(configuration: dict | None = None) -> ChatOpenAI:
     """Return the configured OpenRouter chat model."""
-    name = os.getenv("MODEL_NAME")
+    name = (
+        (configuration or {}).get("model") or os.getenv("MODEL_NAME") or DEFAULT_MODEL
+    )
+    effort = (configuration or {}).get("reasoning_effort")
+    if effort is None:
+        effort = "default" if os.getenv("MODEL_NAME") else "low"
     return ChatOpenAI(
-        model=name or DEFAULT_MODEL,
+        model=name,
         base_url=OPENROUTER_BASE_URL,
         api_key=SecretStr(os.environ["OPENROUTER_API_KEY"]),
-        reasoning_effort=None if name else "low",
+        reasoning_effort=effort,
     )
 
 
-def tracing_callback(claim_id: str, thread_id: str, run_id: str | None = None):
+def tracing_callback(
+    claim_id: str,
+    thread_id: str,
+    run_id: str | None = None,
+    round_id: str | None = None,
+):
     """Create the Langfuse callback for one claim and durable thread."""
     if not all(
         os.getenv(name)
@@ -229,9 +248,12 @@ def tracing_callback(claim_id: str, thread_id: str, run_id: str | None = None):
 class UsageCallback(BaseCallbackHandler):
     """Persist model usage reported with each provider reply."""
 
-    def __init__(self, claim_id: str, run_id: str | None) -> None:
+    def __init__(
+        self, claim_id: str, run_id: str | None, model_name: str | None = None
+    ) -> None:
         self.claim_id = claim_id
         self.run_id = run_id
+        self.model_name = model_name or os.getenv("MODEL_NAME") or DEFAULT_MODEL
 
     def on_llm_end(self, response, **kwargs) -> None:
         """Record OpenRouter token and cost metadata."""
@@ -247,7 +269,7 @@ class UsageCallback(BaseCallbackHandler):
                 json={
                     "claim_id": self.claim_id,
                     "run_id": self.run_id,
-                    "model": os.getenv("MODEL_NAME") or DEFAULT_MODEL,
+                    "model": self.model_name,
                     "input_tokens": usage.get(
                         "input_tokens", usage.get("prompt_tokens", 0)
                     ),
@@ -279,24 +301,28 @@ def work_claim(
     claim_id: str,
     llm: BaseChatModel,
     thread_id: str | None = None,
-    run_id: str | None = None,
-    evaluation: bool = False,
+    context: WorkContext | None = None,
 ) -> str:
     """Run an isolated worker for a claim already moved into review."""
+    run_id = (context or {}).get("run_id")
+    round_id = (context or {}).get("round_id")
+    evaluation = (context or {}).get("evaluation", False)
+    configuration = (context or {}).get("configuration")
     thread_id = thread_id or claim_id
-    graph = build_claim_graph(llm, thread_id)
-    callback = tracing_callback(claim_id, thread_id, run_id)
+    graph = build_claim_graph(llm, thread_id, configuration)
+    callback = tracing_callback(claim_id, thread_id, run_id, round_id)
     callbacks: list[BaseCallbackHandler] = (
         [cast(BaseCallbackHandler, callback)] if callback else []
     )
-    callbacks.append(UsageCallback(claim_id, run_id))
+    model_name = (configuration or {}).get("model")
+    callbacks.append(UsageCallback(claim_id, run_id, model_name))
     config: RunnableConfig = {
         "configurable": {"thread_id": thread_id},
         "callbacks": callbacks,
         "metadata": {
             "langfuse_session_id": f"{claim_id}:{thread_id}",
             "langfuse_session_name": f"{claim_id} {thread_id}",
-            "langfuse_tags": [run_id] if run_id else [],
+            "langfuse_tags": [tag for tag in (round_id, run_id) if tag],
             "undercover_evaluation": evaluation,
         }
         if callback
@@ -318,7 +344,7 @@ def work_claim(
                     json={
                         "claim_id": claim_id,
                         "run_id": run_id,
-                        "model": os.getenv("MODEL_NAME") or DEFAULT_MODEL,
+                        "model": model_name or os.getenv("MODEL_NAME") or DEFAULT_MODEL,
                         "input_tokens": 0,
                         "output_tokens": 0,
                         "cost": 0,
@@ -364,7 +390,9 @@ def checkpointer(thread_id: str):
 class ClaimGraphBuilder:
     """Build and run the hand-written claim workflow graph."""
 
-    def __init__(self, llm: BaseChatModel, thread_id: str) -> None:
+    def __init__(
+        self, llm: BaseChatModel, thread_id: str, configuration: dict | None = None
+    ) -> None:
         self.thread_id = thread_id
         self.tools = [
             get_claim_context,
@@ -375,7 +403,8 @@ class ClaimGraphBuilder:
         ]
         self.model = llm.bind_tools(self.tools)
         self.decider = llm.with_structured_output(ClaimDecision)
-        self.system_message = SystemMessage(content=CLAIM_PROMPT)
+        instructions = (configuration or {}).get("instructions", CLAIM_PROMPT)
+        self.system_message = SystemMessage(content=instructions)
 
     def agent_node(self, state: ClaimState) -> dict:
         """Ask the model for the next claim step."""
@@ -475,9 +504,13 @@ class ClaimGraphBuilder:
         return builder.compile(checkpointer=checkpointer(self.thread_id))
 
 
-def build_claim_graph(llm: BaseChatModel, thread_id: str | None = None):
+def build_claim_graph(
+    llm: BaseChatModel,
+    thread_id: str | None = None,
+    configuration: dict | None = None,
+):
     """Build a checkpointer-backed claim workflow graph."""
-    return ClaimGraphBuilder(llm, thread_id or str(uuid.uuid4())).build()
+    return ClaimGraphBuilder(llm, thread_id or str(uuid.uuid4()), configuration).build()
 
 
 def main() -> None:

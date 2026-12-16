@@ -9,6 +9,9 @@ The data behind UnderCover Travel Insurance, a fictional insurer. Everything her
 - `policies.json`: one policy per trip, with the plan, the add-ons, the purchase date, the trip and the travelers.
 - `customers.json`: contact details and claim history, with the date and a one line summary of each earlier claim. This is personal data.
 - `handlers.json`: the claims handlers.
+- `claim_agent_models.json`: the allowed claim-agent models, reasoning efforts and token prices used by Settings and improvement cost estimates.
+- `improvement_settings.json`: the default held-out objectives, noise and tolerance thresholds, per-round spending limit and evaluation concurrency.
+- `improver_recipe.md`: version 1 of the improver's workflow recipe, restored by `npm run seed`.
 - `claims.json`: the claims queue, twenty-five claims. Each has the customer's story, the items claimed and the supporting documents as text.
 
 ## The documents
@@ -26,6 +29,8 @@ The queue is the development set and the held-out claims are the test set. Nothi
 Every decision also carries a few tags. `difficulty` is `routine`, `hard` (the wording settles it and it stretches a small model) or `manual` (it needs something the prompt does not hold, listed in `needs`: the claims manual, the customer's history or both). `failure_class` groups the hard claims that one rule should fix. `tone` is `plain`, `amusing` or `nod`. `tiny` marks a subset of five claims in each set, one of each kind, which fits inside a free model's daily allowance.
 
 The labs define `get_sample_data(tiny=False, held_out=False)`, which returns the claims of either set with their decisions.
+
+During seeding, handler reasons and references are stored with their decisions in backend-owned evaluation records. The judge and evaluation-set improver context can use those fields. Held-out scores are calculated privately and only aggregate measures are returned to the improver.
 
 A decision is scored on two things: the decision itself and the payout. A valid claim that pays more than $1,000 is still an approve. The payment waits for a handler's sign-off, and `over_approval_limit` marks those claims.
 

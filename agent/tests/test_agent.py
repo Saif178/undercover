@@ -72,7 +72,9 @@ def test_claim_worker_uses_a_fresh_thread_and_has_no_payment_tool(monkeypatch):
             return {"messages": [AIMessage(content="done")]}
 
     monkeypatch.setattr(
-        main, "build_claim_graph", lambda llm, thread_id=None: FakeGraph()
+        main,
+        "build_claim_graph",
+        lambda llm, thread_id=None, configuration=None: FakeGraph(),
     )
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "stub")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "stub")
@@ -85,7 +87,9 @@ def test_claim_worker_uses_a_fresh_thread_and_has_no_payment_tool(monkeypatch):
     fake_model = StubModel(messages=iter([]))
     assert main.work_claim("CLM-1001", fake_model) == "done"
     assert main.work_claim("CLM-1002", fake_model) == "done"
-    assert main.work_claim("CLM-1003", fake_model, run_id="run-9") == "done"
+    assert (
+        main.work_claim("CLM-1003", fake_model, context={"run_id": "run-9"}) == "done"
+    )
     assert len(set(thread_ids)) == 3
     assert configs[0]["metadata"]["langfuse_session_id"] == "CLM-1001:CLM-1001"
     assert configs[1]["metadata"]["langfuse_session_name"] == "CLM-1002 CLM-1002"
@@ -154,11 +158,17 @@ def test_claim_work_time_excludes_pause_between_graph_invocations(monkeypatch):
             return {"messages": [AIMessage(content="resumed")]}
 
     monkeypatch.setattr(
-        main, "build_claim_graph", lambda _llm, thread_id=None: PausingGraph()
+        main,
+        "build_claim_graph",
+        lambda _llm, thread_id=None, configuration=None: PausingGraph(),
     )
     fake_model = StubModel(messages=iter([]))
-    main.work_claim("CLM-1001", fake_model, "pause-thread", run_id=run["run_id"])
-    main.work_claim("CLM-1001", fake_model, "pause-thread", run_id=run["run_id"])
+    main.work_claim(
+        "CLM-1001", fake_model, "pause-thread", context={"run_id": run["run_id"]}
+    )
+    main.work_claim(
+        "CLM-1001", fake_model, "pause-thread", context={"run_id": run["run_id"]}
+    )
     current = client.get("/api/runs/current").json()
     assert current["work_seconds"] == 6
 
@@ -184,10 +194,14 @@ def test_failed_claim_attempt_still_records_active_work_time(monkeypatch):
             raise RuntimeError("model attempt failed")
 
     monkeypatch.setattr(
-        main, "build_claim_graph", lambda _llm, thread_id=None: FailingGraph()
+        main,
+        "build_claim_graph",
+        lambda _llm, thread_id=None, configuration=None: FailingGraph(),
     )
     with pytest.raises(RuntimeError, match="model attempt failed"):
-        main.work_claim("CLM-1001", StubModel(messages=iter([])), run_id=run["run_id"])
+        main.work_claim(
+            "CLM-1001", StubModel(messages=iter([])), context={"run_id": run["run_id"]}
+        )
     assert client.get("/api/runs/current").json()["work_seconds"] == 4
 
 
@@ -203,7 +217,7 @@ def test_prompt_uses_wording_only_and_model_configuration(monkeypatch):
     monkeypatch.setenv("MODEL_NAME", "openrouter/free")
     override = main.model()
     assert override.model_name == "openrouter/free"
-    assert override.reasoning_effort is None
+    assert override.reasoning_effort == "default"
 
 
 def test_graph_pays_under_limit_and_resumes_signed_off_claim_once(monkeypatch):

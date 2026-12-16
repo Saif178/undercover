@@ -1,7 +1,9 @@
 """Tests for claims data and payment controls."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+from typing import Literal
 
 import httpx
 import jwt
@@ -112,6 +114,224 @@ def test_reseeding_restores_operational_claims_and_clears_runs():
     assert claim["attempts"] == 0
     assert client.get("/api/runs/current").json() is None
     assert "evals" not in repr(client.get("/api/claims").json()).lower()
+
+
+def test_configuration_and_recipe_seed_version_one_and_agent_read_is_private():
+    configuration = client.get("/api/configuration/current").json()
+    assert configuration["version"] == 1
+    assert configuration["model"] == "openai/gpt-6-luna"
+    assert configuration["reasoning_effort"] == "low"
+    assert "scores" not in configuration
+    assert "held_out_scores" not in configuration
+    assert "decision" not in configuration
+    assert main.current_recipe()["version"] == 1
+    settings = client.get("/api/settings").json()
+    assert settings["approval_limit"] == 1000
+    assert settings["evaluation_concurrency"] == 25
+
+
+def test_recipe_history_is_authenticated_and_shows_unified_changes():
+    first = client.get("/api/recipes")
+    assert first.status_code == 200
+    assert first.json()["current_version"] == 1
+    assert first.json()["versions"][0]["diff"].startswith("--- ")
+
+    second_recipe = {
+        "version": 2,
+        "recipe": "Review misses carefully.\nUse read_results.",
+        "reason": "Focus on claims the agent missed.",
+        "approved_by": "Dana Whitfield",
+    }
+    main.DB.execute(
+        "INSERT INTO recipe_versions VALUES (?, ?)",
+        (2, json.dumps(second_recipe)),
+    )
+    main.DB.execute("UPDATE recipe_state SET current_version = 2 WHERE id = 1")
+    history = client.get("/api/recipes").json()
+    assert history["current_version"] == 2
+    assert len(history["versions"]) == 2
+    assert "+Use read_results." in history["versions"][1]["diff"]
+
+    main.app.dependency_overrides.pop(get_handler)
+    try:
+        assert client.get("/api/recipes").status_code == 401
+    finally:
+        main.app.dependency_overrides[get_handler] = lambda: AUTH_HANDLER
+
+
+def test_dispatch_and_evaluation_snapshots_record_configuration_version():
+    dispatch = client.post(
+        "/api/runs",
+        json={"items": [], "concurrency": 2},
+    ).json()
+    assert dispatch["configuration_version"] == 1
+    assert dispatch["configuration"]["version"] == 1
+    client.post(f"/api/runs/{dispatch['run_id']}/complete", json={"message": "done"})
+    evaluation = client.post(
+        "/api/evaluations/create",
+        json={"dataset": "held_out", "size": "tiny", "concurrency": 2},
+    )
+    assert evaluation.status_code == 200
+    run = client.get(f"/api/runs/{evaluation.json()['run_id']}").json()
+    assert run["configuration_version"] == 1
+    assert run["configuration"]["version"] == 1
+
+
+def test_settings_are_audited_and_new_limit_applies_to_later_decisions():
+    payload = {
+        "approval_limit": 1500,
+        "objectives": {"accuracy": 0.6, "grade": 1.0},
+        "noise": {
+            "accuracy": 0.1,
+            "grade": 0.15,
+            "cost_per_claim": 0.15,
+            "seconds_per_claim": 0.15,
+        },
+        "tolerance": {
+            "accuracy": 0.1,
+            "grade": 0.15,
+            "cost_per_claim": 1.0,
+            "seconds_per_claim": 0.25,
+        },
+        "round_spend_limit": 0.5,
+        "evaluation_concurrency": 25,
+    }
+    updated = client.put("/api/settings", json=payload)
+    assert updated.status_code == 200
+    assert updated.json()["approval_limit"] == 1500
+    assert updated.json()["changed_by"] == "Dana Whitfield"
+    assert updated.json()["changed_at"]
+    assert (
+        client.get("/api/settings/history").json()[0]["changed_by"] == "Dana Whitfield"
+    )
+    decide("CLM-1001", "approve", 1200)
+    decision = client.get("/api/claims/CLM-1001").json()
+    assert decision["approval_limit"] == 1500
+    assert decision["status"] == "in_progress"
+
+
+def test_only_senior_handlers_can_change_settings():
+    main.app.dependency_overrides[get_handler] = lambda: {
+        **AUTH_HANDLER,
+        "can_approve_over_limit": False,
+    }
+    payload = {
+        "approval_limit": 900,
+        "objectives": {"accuracy": 0.6, "grade": 1.0},
+        "noise": {
+            "accuracy": 0.1,
+            "grade": 0.15,
+            "cost_per_claim": 0.15,
+            "seconds_per_claim": 0.15,
+        },
+        "tolerance": {
+            "accuracy": 0.1,
+            "grade": 0.15,
+            "cost_per_claim": 1.0,
+            "seconds_per_claim": 0.25,
+        },
+        "round_spend_limit": 0.5,
+        "evaluation_concurrency": 25,
+    }
+    assert client.put("/api/settings", json=payload).status_code == 403
+
+
+def test_evaluation_grades_undecided_claims_as_f_without_calling_judge(monkeypatch):
+    created = client.post(
+        "/api/evaluations/create",
+        json={"dataset": "held_out", "size": "tiny", "concurrency": 5},
+    ).json()
+    calls = []
+    monkeypatch.setattr(main.judge, "grade_claim", lambda *_args: calls.append(True))
+    main.grade_evaluation(created["run_id"])
+    scored = client.get(f"/api/evaluations/{created['run_id']}").json()
+    assert calls == []
+    assert all(comparison["grade"] == 0 for comparison in scored["claims"])
+    assert all(comparison["letter"] == "F" for comparison in scored["claims"])
+    assert scored["metrics"]["grade"] == 0
+
+
+def test_evaluation_judge_scores_and_cost_are_reported_separately(monkeypatch):
+    created = client.post(
+        "/api/evaluations/create",
+        json={"dataset": "held_out", "size": "tiny", "concurrency": 5},
+    ).json()
+    copies = client.get(f"/api/evaluations/{created['run_id']}/claims").json()
+    claim_id = copies[0]["claim_id"]
+    client.post(f"/api/claims/{claim_id}/start")
+    client.post(
+        f"/api/claims/{claim_id}/decision",
+        json={
+            "decision": "decline",
+            "payout": 0,
+            "reason": (
+                "Section 5 excludes this loss. The documents confirm the exclusion."
+            ),
+        },
+    )
+    seen = []
+
+    def stub_judge(agent_answer, handler_answer):
+        seen.append((agent_answer, handler_answer))
+        return {
+            "grade": 2.25,
+            "letter": "B",
+            "grade_probabilities": {"B": 0.8},
+            "same_grounds": 0.9,
+            "same_section": 0.75,
+            "judge_cost": 0.04,
+        }
+
+    monkeypatch.delenv("MODEL_NAME", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "stand-in")
+    monkeypatch.setattr(main.judge, "grade_claim", stub_judge)
+    main.grade_evaluation(created["run_id"])
+    scored = client.get(f"/api/evaluations/{created['run_id']}").json()
+    compared = next(
+        item for item in scored["claims"] if item["claim"]["claim_id"] == claim_id
+    )
+    assert compared["grade"] == 2.25
+    assert compared["letter"] == "B"
+    assert compared["same_grounds"] == 0.9
+    assert compared["same_section"] == 0.75
+    assert scored["metrics"]["judge_cost"] == 0.04
+    assert seen[0][1]["reason"]
+    assert seen[0][1]["reference"]
+
+
+def test_evaluation_judge_failures_are_ungraded_and_excluded(monkeypatch):
+    created = client.post(
+        "/api/evaluations/create",
+        json={"dataset": "held_out", "size": "tiny", "concurrency": 5},
+    ).json()
+    copies = client.get(f"/api/evaluations/{created['run_id']}/claims").json()
+    claim_id = copies[0]["claim_id"]
+    client.post(f"/api/claims/{claim_id}/start")
+    client.post(
+        f"/api/claims/{claim_id}/decision",
+        json={
+            "decision": "decline",
+            "payout": 0,
+            "reason": (
+                "Section 5 excludes this loss. The documents confirm the exclusion."
+            ),
+        },
+    )
+    monkeypatch.delenv("MODEL_NAME", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "stand-in")
+    monkeypatch.setattr(
+        main.judge,
+        "grade_claim",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("stubbed failure")),
+    )
+    main.grade_evaluation(created["run_id"])
+    scored = client.get(f"/api/evaluations/{created['run_id']}").json()
+    graded_claim = next(
+        item for item in scored["claims"] if item["claim"]["claim_id"] == claim_id
+    )
+    assert graded_claim["grade"] is None
+    assert graded_claim["letter"] is None
+    assert scored["metrics"]["grade"] == 0
 
 
 def test_startup_seed_does_not_overwrite_persisted_claims_or_runs():
@@ -604,3 +824,224 @@ def test_retry_marks_failed_claim_for_handler_and_prevents_decided_retry():
         client.post("/api/claims/CLM-1002/retry", json={"attempt": 1}).status_code
         == 409
     )
+
+
+def test_round_cost_estimate_uses_observed_model_and_freezes_budget():
+    historical = {
+        "run_id": "historical-1",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "status": "complete",
+        "run_type": "evaluation",
+        "model": "openai/gpt-6-luna",
+        "items": [],
+    }
+    main.save_run(historical)
+    for claim_id in ("history-a", "history-b"):
+        main.DB.execute(
+            "INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (claim_id, claim_id, "historical-1", "openai/gpt-6-luna", 10, 4, 0.2, 1),
+        )
+    round_record = {
+        "round_id": "round-estimate",
+        "settings": {"round_spend_limit": 5.0},
+        "evaluation_runs": [],
+    }
+    estimate = main.estimate_round_evaluation(round_record, "held_out", 1, 1)
+    assert estimate["cost_per_claim"] == 0.2
+    assert estimate["estimated_cost"] == estimate["claims_per_evaluation"] * 0.2
+    assert estimate["affordable"] is True
+
+
+def test_round_claim_budget_reserves_and_releases_estimated_spend():
+    historical = {
+        "run_id": "historical-budget",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "status": "complete",
+        "run_type": "evaluation",
+        "model": "openai/gpt-6-luna",
+        "items": [],
+    }
+    main.save_run(historical)
+    main.DB.execute(
+        "INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "history-usage",
+            "history-claim",
+            "historical-budget",
+            "openai/gpt-6-luna",
+            10,
+            4,
+            0.15,
+            1,
+        ),
+    )
+    round_record = {
+        "round_id": "round-budget",
+        "settings": {"round_spend_limit": 0.15},
+        "evaluation_runs": [],
+    }
+    main.save_improvement_round(round_record)
+    run = {
+        "run_id": "round-budget-eval",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "status": "in_progress",
+        "run_type": "evaluation",
+        "dataset": "held_out",
+        "model": "openai/gpt-6-luna",
+        "configuration_version": 1,
+        "round_id": "round-budget",
+        "items": [],
+    }
+    main.save_run(run)
+    request = main.ImprovementClaimBudget(
+        action="reserve",
+        run_id=run["run_id"],
+        claim_id="copy-1",
+        configuration_version=1,
+    )
+    assert main.reserve_improvement_claim_budget("round-budget", request)["allowed"]
+    denied = main.ImprovementClaimBudget(
+        action="reserve",
+        run_id=run["run_id"],
+        claim_id="copy-2",
+        configuration_version=1,
+    )
+    assert (
+        main.reserve_improvement_claim_budget("round-budget", denied)["allowed"]
+        is False
+    )
+    release = request.model_copy(update={"action": "release"})
+    assert main.reserve_improvement_claim_budget("round-budget", release)["allowed"]
+
+
+def test_improver_context_exposes_queue_labels_but_only_held_out_scores():
+    round_id = "round-context"
+    settings = client.get("/api/settings").json()
+    main.save_improvement_round(
+        {
+            "round_id": round_id,
+            "settings": settings,
+            "evaluation_runs": [],
+            "cost": 0,
+        }
+    )
+
+    def completed_evaluation(dataset: Literal["queue", "held_out"]) -> dict:
+        result = main.create_evaluation_for_configuration(
+            main.EvaluationStart(dataset=dataset, size="tiny", concurrency=1),
+            main.current_configuration(),
+        )
+        run = main.get_run(result["run_id"])
+        assert run is not None
+        run.update(status="complete", size="whole", round_id=round_id)
+        for index, claim_id in enumerate(result["claim_ids"]):
+            answer_row = main.DB.execute(
+                "SELECT answer FROM evaluation_answers "
+                "WHERE evaluation_id = ? AND claim_id = ?",
+                (result["run_id"], claim_id),
+            ).fetchone()
+            assert answer_row is not None
+            answer = json.loads(answer_row["answer"])
+            claim = main.get_claim(claim_id)
+            claim["decision"] = {
+                "decision": answer["decision"],
+                "payout": answer["payout"],
+                "reason": "The agent cites policy section 3 with supporting records.",
+            }
+            main.save(claim)
+            if index == 0:
+                grade = {
+                    "grade": 2.4,
+                    "letter": "B",
+                    "grade_probabilities": {"B": 0.8},
+                    "same_grounds": 0.9,
+                    "same_section": 0.7,
+                    "judge_cost": 0.002,
+                    "graded": True,
+                }
+                main.DB.execute(
+                    "INSERT INTO evaluation_grades VALUES (?, ?, ?)",
+                    (result["run_id"], claim_id, json.dumps(grade)),
+                )
+        main.save_run(run)
+        return {**run, "claim_ids": result["claim_ids"]}
+
+    queue_run = completed_evaluation("queue")
+    held_out_run = completed_evaluation("held_out")
+    context = main.read_improvement_context(round_id)
+
+    assert context["evaluation_set"]
+    learning_item = context["evaluation_set"][0]
+    assert learning_item["handler"]["reason"]
+    assert learning_item["handler"]["reference"]
+    assert learning_item["grade"] == 2.4
+    assert learning_item["letter"] == "B"
+    assert learning_item["same_grounds"] == 0.9
+    assert learning_item["same_section"] == 0.7
+    assert context["held_out_scores"]
+    assert "claims" not in context["held_out_scores"][0]
+    assert "handler" not in context["held_out_scores"][0]
+    assert all(
+        key not in context["held_out_scores"][0]
+        for key in ("reason", "reference", "decision")
+    )
+    held_out_claims = set(held_out_run["claim_ids"])
+    assert not held_out_claims.intersection(
+        item["claim"]["claim_id"] for item in context["evaluation_set"]
+    )
+    assert queue_run["run_id"] != held_out_run["run_id"]
+
+
+def test_improvement_trial_freezes_settings_and_only_approved_versions_promote(
+    monkeypatch,
+):
+    class AgentResponse:
+        status_code = 202
+        is_error = False
+
+        def json(self):
+            return {"status": "in_progress"}
+
+    monkeypatch.setattr(main.httpx, "post", lambda *args, **kwargs: AgentResponse())
+    started = main.start_improvement(AUTH_HANDLER)
+    round_id = started["round_id"]
+    old_limit = started["settings"]["approval_limit"]
+    settings = client.get("/api/settings").json()
+    update = main.SettingUpdate(
+        approval_limit=old_limit + 50,
+        objectives=settings["objectives"],
+        noise=settings["noise"],
+        tolerance=settings["tolerance"],
+        round_spend_limit=settings["round_spend_limit"],
+        evaluation_concurrency=settings["evaluation_concurrency"],
+    )
+    main.update_settings(update, AUTH_HANDLER)
+    saved_round = main.read_improvement_round(round_id)
+    assert saved_round is not None
+    assert saved_round["settings"]["approval_limit"] == old_limit
+
+    main.save_improvement_state(
+        round_id,
+        {
+            "status": "awaiting_approval",
+            "proposal": {"type": "propose_change"},
+            "history": [{"type": "approve", "handler": "Dana Whitfield"}],
+            "review_handler": "Dana Whitfield",
+        },
+    )
+    config = main.save_approved_configuration(
+        round_id,
+        main.ImprovementConfigurationProposal(
+            instructions="Use the policy wording and explain the relevant section.",
+            model="openai/gpt-6-luna",
+            reasoning_effort="low",
+            reason="The new rule addresses repeated unsupported approvals.",
+        ),
+    )
+    assert config["version"] == 2
+    assert main.current_configuration()["version"] == 1
+    verdict = main.record_improvement_verdict(
+        round_id, {"version": 2, "kept": True, "reason": "Met the objectives."}
+    )
+    assert verdict["verdict_reached"] is True
+    assert main.current_configuration()["version"] == 2

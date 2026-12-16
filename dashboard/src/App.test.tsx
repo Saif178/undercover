@@ -166,7 +166,7 @@ it("explains why a handler cannot sign off an over-limit payout", async () => {
   expect(screen.queryByRole("button", { name: "Sign off" })).toBeNull();
 });
 
-it("renders queue, claim details, all queue states, activity and read-only instructions", async () => {
+it("renders the claims workspace, queue states and activity", async () => {
   const records = [
     "waiting",
     "in_progress",
@@ -227,9 +227,6 @@ it("renders queue, claim details, all queue states, activity and read-only instr
   const runPlan = screen.getByLabelText("Current agent run");
   for (const status of ["to do", "in progress", "done", "handler"])
     expect(within(runPlan).getByText(status)).toBeDefined();
-  expect(
-    screen.getByText("Follow policy wording and claims manual."),
-  ).toBeDefined();
   fireEvent.click(screen.getByRole("button", { name: /CLM-1001/ }));
   expect(await screen.findByText("The flight was delayed.")).toBeDefined();
   expect(screen.getByText("Claim received.")).toBeDefined();
@@ -240,6 +237,8 @@ it("renders queue, claim details, all queue states, activity and read-only instr
   expect(screen.getByText("Customer claim history")).toBeDefined();
   expect(screen.getByText("CLM-0412 · Checked bag arrived late")).toBeDefined();
   expect(screen.getByText("Read policy wording")).toBeDefined();
+  expect(screen.getByRole("button", { name: "Configuration" })).toBeDefined();
+  expect(screen.getByRole("button", { name: "Settings" })).toBeDefined();
   const queue = within(screen.getByLabelText("Claims queue"));
   for (const status of [
     "waiting",
@@ -390,6 +389,8 @@ it("starts and reviews an evaluation on the Scoreboard", async () => {
       decision_accuracy: 0.8,
       accuracy: 0.6,
       cost_of_mistakes: 100,
+      grade: null,
+      judge_cost: 0,
       straight_through: 0.8,
       model_cost_per_claim: 0.01,
       time_per_claim: 2,
@@ -403,6 +404,10 @@ it("starts and reviews an evaluation on the Scoreboard", async () => {
         decision_accuracy: true,
         accuracy: true,
         mistake_cost: 0,
+        grade: null,
+        letter: null,
+        same_grounds: null,
+        same_section: null,
       },
     ],
   };

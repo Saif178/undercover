@@ -33,15 +33,29 @@ When an approved payout is over the limit, the agent keeps its decision and wait
 - The claim agent's instructions, read only.
 - A dispatch's claims and statuses, plus a summary of its decisions, approvals waiting for sign-off, claims needing a handler, model cost and working time.
 - A Scoreboard of evaluations with decision accuracy, accuracy within one dollar, mistake cost, straight-through rate, model cost and time; each result opens to the claim comparisons and claim copy.
+- An explanation grade and grounds and section checks for each evaluation, with judge cost shown separately from claim-agent cost.
+- Version history for the claim-agent configuration, including held-out measures and the change from the prior version.
+- A Settings page for the approval limit and improvement objectives, thresholds, spending cap and evaluation concurrency. Show the allowed claim-agent models and their prices.
+- An Improvement page where senior handlers can review measured proposals, round progress, held-out results, verdicts, spending and recipe history.
 
 Handlers can start a dispatch from the queue page and choose N from 1 to 25, starting at 3. They can start an evaluation on the Scoreboard for either the evaluation set or the held-out set, using all claims or its five `tiny` claims.
 
 ## Rules
 
-- A payout over $1,000 needs a handler's sign-off. The agent can approve such a claim, but the payment waits until a handler signs off. The system must block the payment until then, even if the agent tries to pay.
+- A payout over the configured approval limit (initially $1,000) needs a senior handler's sign-off. The agent can approve such a claim, but the payment waits until a handler signs off. The system must block the payment until then, even if the agent tries to pay.
 - Decisions follow the policy wording and the claims manual. The agent looks up the relevant sections of both while working and records which sections it read.
 - Our handlers' own decisions on these claims are in `data/evals/`. We use them to check the agent's work. The agent must never see them.
 - Amounts are in US dollars.
+
+## Configuration and improvement
+
+The claim agent's instructions, model and reasoning effort are stored as immutable configuration versions. Dispatches and evaluations record the version they use. The Configuration page shows each version's change, approval and held-out scores. Model prices and reasoning-effort choices come from the allowed-model data file.
+
+Evaluations grade decided claims against the handlers' reasons and references. The backend keeps the judge result, including its F-to-A likelihoods, explanation score and grounds and section checks. It grades an undecided claim F without calling the judge and excludes failed or ungraded calls from the average.
+
+A senior handler can start or stop one improvement round at a time and approve or reject each configuration or recipe proposal. The improver can read handler labels and reasons from the evaluation set, but it sees only aggregate measures from held-out evaluations. A candidate changes the current version only after approval and a passing held-out verdict against the configured objectives, noise and tolerance. Each round freezes its settings, accounts for improver, agent and judge costs against its spend limit, and rolls back stopped or unaffordable trials.
+
+Handlers sign in with email and password through Supabase Auth. There is no sign-up. The backend resolves each session to a seeded handler and enforces permissions for sign-off, dispatches, evaluations, settings and improvement actions. Dana Whitfield can approve over-limit payouts; Marcus Oyelaran and Priya Raman cannot. Appearance is stored per browser as light, dark or system.
 
 ## Our records
 
@@ -49,6 +63,5 @@ Everything is in `data/`, described in `data/README.md`: the claims queue, the p
 
 ## Not for now
 
-- No sign-in. Everyone who uses the screens sees everything.
 - No real payments.
 - No messages to customers.

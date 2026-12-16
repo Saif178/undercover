@@ -1,11 +1,10 @@
 ﻿import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
-import { Scoreboard } from "./Scoreboard";
+import { PageContent } from "./DashboardPages";
 import { apiRequest as request, supabase, type Handler } from "./auth";
 import type { SyntheticEvent } from "react";
-import { ClaimDetailView } from "./ClaimDetailView";
 import "./style.css";
 
-interface Claim {
+export interface Claim {
   claim_id: string;
   summary: string;
   status: string;
@@ -50,7 +49,7 @@ export interface Detail extends Claim {
   policy_wording: string;
 }
 
-interface Run {
+export interface Run {
   run_id: string;
   status: string;
   summary: string;
@@ -59,20 +58,56 @@ interface Run {
   items: { claim_id: string; description: string; status: string }[];
 }
 
-const money = (amount: number) =>
-  new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
-    amount,
+export type Page =
+  "claims" | "scoreboard" | "configuration" | "settings" | "improvement";
+
+function pageLabel(page: Page) {
+  switch (page) {
+    case "claims":
+      return "Claims";
+    case "scoreboard":
+      return "Scoreboard";
+    case "configuration":
+      return "Configuration";
+    case "settings":
+      return "Settings";
+    case "improvement":
+      return "Improvement";
+  }
+}
+
+function Appearance({
+  value,
+  onChange,
+}: Readonly<{ value: string; onChange: (value: string) => void }>) {
+  return (
+    <label className="appearance-control">
+      Appearance
+      <select
+        value={value}
+        onChange={(event) => {
+          onChange(event.target.value);
+        }}
+      >
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </label>
   );
+}
 
 export function App() {
   const [claims, setClaims] = useState<Claim[]>([]);
   const [selected, setSelected] = useState<Detail | null>(null);
-  const [instructions, setInstructions] = useState({ claim: "" });
   const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState("");
   const [handler, setHandler] = useState<Handler | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [page, setPage] = useState<"claims" | "scoreboard">("claims");
+  const [appearance, setAppearance] = useState(
+    () => localStorage.getItem("undercover-appearance") ?? "system",
+  );
+  const [page, setPage] = useState<Page>("claims");
   const loadQueue = async (): Promise<void> => {
     setClaims(await request<Claim[]>("/api/claims"));
   };
@@ -106,7 +141,12 @@ export function App() {
     };
   }, []);
 
-  useInitialize(setClaims, setInstructions, setRun, setError, handler !== null);
+  useEffect(() => {
+    localStorage.setItem("undercover-appearance", appearance);
+    document.documentElement.dataset.theme = appearance;
+  }, [appearance]);
+
+  useInitialize(setClaims, setRun, setError, handler !== null);
 
   const selectedId = selected?.claim_id;
   useLiveUpdates(setClaims, setRun, selectedId, setSelected);
@@ -163,29 +203,46 @@ export function App() {
           <h1>Claims desk</h1>
           <p>Signed in as {handler.name}</p>
         </div>
-        <div className="header-actions">
-          <button
-            className="pilot"
-            onClick={() => {
-              setPage(page === "claims" ? "scoreboard" : "claims");
-            }}
-          >
-            {page === "claims" ? "Scoreboard" : "Claims"}
-          </button>
+        <nav className="header-actions" aria-label="Main navigation">
+          {(
+            [
+              "claims",
+              "scoreboard",
+              "configuration",
+              "settings",
+              "improvement",
+            ] as const
+          ).map((destination) => (
+            <button
+              className={page === destination ? "pilot" : "secondary"}
+              key={destination}
+              onClick={() => {
+                setPage(destination);
+              }}
+            >
+              {pageLabel(destination)}
+            </button>
+          ))}
           <button
             className="secondary"
             onClick={() => void supabase.auth.signOut()}
           >
             Sign out
           </button>
-        </div>
+          <Appearance value={appearance} onChange={setAppearance} />
+        </nav>
       </header>
       {error && (
         <p role="alert" className="error">
           {error}
         </p>
       )}
-      {page === "scoreboard" ? (
+      {/*
+      {page === "configuration" ? (
+        <Configuration />
+      ) : page === "settings" ? (
+        <Settings canEdit={handler.can_approve_over_limit} />
+      ) : page === "scoreboard" ? (
         <Scoreboard
           onOpenClaim={(claimId) => {
             setPage("claims");
@@ -247,18 +304,28 @@ export function App() {
             )}{" "}
             <section className="panel instructions">
               <p className="eyebrow">CLAIM AGENT INSTRUCTIONS Â· READ ONLY</p>
-              <pre>{instructions.claim}</pre>
             </section>
           </section>
         </div>
       )}
+      */}
+      <PageContent
+        page={page}
+        handler={handler}
+        claims={claims}
+        selected={selected}
+        run={run}
+        setPage={setPage}
+        loadDetail={loadDetail}
+        act={act}
+        startDispatch={startDispatch}
+      />
     </main>
   );
 }
 
 function useInitialize(
   setClaims: Dispatch<SetStateAction<Claim[]>>,
-  setInstructions: Dispatch<SetStateAction<{ claim: string }>>,
   setRun: Dispatch<SetStateAction<Run | null>>,
   setError: Dispatch<SetStateAction<string>>,
   enabled: boolean,
@@ -267,19 +334,17 @@ function useInitialize(
     if (!enabled) return;
     void (async () => {
       try {
-        const [queue, data, currentRun] = await Promise.all([
+        const [queue, currentRun] = await Promise.all([
           request<Claim[]>("/api/claims"),
-          request<{ claim_instructions: string }>("/api/instructions"),
           request<Run | null>("/api/runs/current"),
         ]);
         setClaims(queue);
-        setInstructions({ claim: data.claim_instructions });
         setRun(currentRun);
       } catch {
         setError("Could not connect to the claims service.");
       }
     })();
-  }, [enabled, setClaims, setError, setInstructions, setRun]);
+  }, [enabled, setClaims, setError, setRun]);
 }
 
 function SignIn({
@@ -397,65 +462,4 @@ function useLiveUpdates(
       window.clearInterval(timer);
     };
   }, [selectedId, setSelected]);
-}
-
-function RunPlanView({
-  run,
-  startDispatch,
-}: Readonly<{
-  run: Run | null;
-  startDispatch: (concurrency: number) => void;
-}>) {
-  const [concurrency, setConcurrency] = useState(3);
-  return (
-    <div className="run-plan" aria-label="Current agent run">
-      <h3>Dispatch</h3>
-      <label>
-        Claim agents at once
-        <input
-          aria-label="Claim agents at once"
-          type="number"
-          min={1}
-          max={25}
-          value={concurrency}
-          onChange={(event) => {
-            setConcurrency(
-              Math.max(1, Math.min(25, Number(event.target.value))),
-            );
-          }}
-        />
-      </label>
-      <button
-        onClick={() => {
-          startDispatch(concurrency);
-        }}
-        disabled={run?.status === "in_progress"}
-      >
-        Start dispatch
-      </button>
-      {run && (
-        <>
-          {run.summary && <p>{run.summary}</p>}
-          {run.model_cost !== undefined && (
-            <p>Model cost: {money(run.model_cost)}</p>
-          )}
-          {run.work_seconds !== undefined && (
-            <p>Work time: {run.work_seconds.toFixed(1)} seconds</p>
-          )}
-          <ol>
-            {run.items.map((item) => (
-              <li key={item.claim_id}>
-                <span>
-                  {item.claim_id}: {item.description}
-                </span>
-                <span className={`status ${item.status}`}>
-                  {item.status.replaceAll("_", " ")}
-                </span>
-              </li>
-            ))}
-          </ol>
-        </>
-      )}
-    </div>
-  );
 }

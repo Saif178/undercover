@@ -19,7 +19,7 @@ export async function currentSession(): Promise<Session | null> {
 
 export async function apiRequest<T>(
   path: string,
-  init?: { method?: "POST"; body?: string },
+  init?: { method?: "POST" | "PUT"; body?: string },
 ): Promise<T> {
   const session = await currentSession();
   const headers: Record<string, string> = {

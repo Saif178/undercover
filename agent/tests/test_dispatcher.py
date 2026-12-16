@@ -22,6 +22,7 @@ class FakeBackend:
     def __init__(self, claims, run):
         self.claims = {claim["claim_id"]: claim for claim in claims}
         self.run = run
+        self.configuration = run.get("configuration", {"version": 1})
         self.lock = threading.Lock()
 
     def __enter__(self):
@@ -34,8 +35,12 @@ class FakeBackend:
         with self.lock:
             if path == "/api/claims":
                 return FakeResponse(list(self.claims.values()))
+            if path == f"/api/runs/{self.run['run_id']}":
+                return FakeResponse(self.run)
             if path == "/api/runs/current":
                 return FakeResponse(self.run)
+            if path.startswith("/api/runs/"):
+                return FakeResponse({"configuration": self.configuration})
             claim_id = path.rsplit("/", 1)[-1]
             return FakeResponse(self.claims[claim_id].copy())
 
@@ -45,8 +50,13 @@ class FakeBackend:
             if path.endswith("/start"):
                 claim_id = path.split("/")[-2]
                 self.claims[claim_id]["status"] = "in_progress"
+            elif path.endswith("/configuration"):
+                claim_id = path.split("/")[-2]
+                self.claims[claim_id]["configuration"] = payload["configuration"]
             elif path == "/api/model-usage":
                 return FakeResponse({"status": "recorded"})
+            elif "/claim-budget" in path:
+                return FakeResponse({"allowed": True, "budget_left": 1})
             elif "/items/" in path:
                 claim_id = path.rsplit("/", 1)[-1]
                 item = next(i for i in self.run["items"] if i["claim_id"] == claim_id)
@@ -65,23 +75,29 @@ def test_dispatcher_fans_out_oldest_claims_with_bounded_concurrency(monkeypatch)
     run = {
         "run_id": "run-1",
         "status": "in_progress",
+        "configuration": {"version": 1, "model": "openai/gpt-6-luna"},
         "items": [
             {"claim_id": claim["claim_id"], "description": "Review", "status": "to_do"}
             for claim in claims
         ],
     }
     fake = FakeBackend(claims, run)
+    dispatcher.agent.ACTIVE_CLAIMS.clear()
     monkeypatch.setattr(dispatcher, "backend", lambda: fake)
     fake_model = SimpleNamespace(model_name="openai/gpt-6-luna")
-    monkeypatch.setattr(dispatcher.agent, "model", lambda: fake_model)
+    monkeypatch.setattr(
+        dispatcher.agent, "model", lambda _configuration=None: fake_model
+    )
     active = 0
     maximum = 0
     guard = threading.Lock()
 
-    def work(_claim_id, _llm, _thread_id, run_id=None, evaluation=False):
+    def work(_claim_id, _llm, _thread_id, context=None):
         nonlocal active, maximum
-        assert run_id == "run-1"
-        assert not evaluation
+        assert context is not None
+        assert context["run_id"] == "run-1"
+        assert not context["evaluation"]
+        assert context["configuration"] == fake.configuration
         with guard:
             active += 1
             maximum = max(maximum, active)

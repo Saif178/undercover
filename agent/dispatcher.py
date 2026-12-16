@@ -22,6 +22,7 @@ class DispatchState(TypedDict, total=False):
     results: Annotated[list[str], operator.add]
     claim_ids: list[str]
     evaluation: bool
+    round_id: str
 
 
 def backend() -> httpx.Client:
@@ -60,6 +61,7 @@ def fan_out(state: DispatchState) -> list[Send]:
                 "run_id": state.get("run_id", ""),
                 "claims": [claim],
                 "evaluation": state.get("evaluation", False),
+                "round_id": state.get("round_id", ""),
             },
         )
         for claim in state.get("claims", [])
@@ -74,6 +76,44 @@ def _mark(run_id: str, claim_id: str, status: str) -> None:
 
 
 def work_one(state: DispatchState) -> dict:
+    """Reserve round budget before starting a claim, then release it on completion."""
+    round_id = state.get("round_id", "")
+    claim = state.get("claims", [{}])[0]
+    if not round_id:
+        return _work_one(state)
+    run_id = state.get("run_id", "")
+    claim_id = claim["claim_id"]
+    with backend() as client:
+        run = client.get(f"/api/runs/{run_id}").json()
+        budget = client.post(
+            f"/api/improvements/{round_id}/claim-budget",
+            json={
+                "action": "reserve",
+                "run_id": run_id,
+                "claim_id": claim_id,
+                "configuration_version": run["configuration_version"],
+            },
+        )
+        budget.raise_for_status()
+        if not budget.json()["allowed"]:
+            _mark(run_id, claim_id, "stopped")
+            return {"results": [claim_id]}
+    try:
+        return _work_one(state)
+    finally:
+        with backend() as client:
+            client.post(
+                f"/api/improvements/{round_id}/claim-budget",
+                json={
+                    "action": "release",
+                    "run_id": run_id,
+                    "claim_id": claim_id,
+                    "configuration_version": run["configuration_version"],
+                },
+            ).raise_for_status()
+
+
+def _work_one(state: DispatchState) -> dict:
     """Work one claim while isolating errors from other workers."""
     claim = state.get("claims", [{}])[0]
     claim_id = claim["claim_id"]
@@ -85,22 +125,40 @@ def work_one(state: DispatchState) -> dict:
             return {"results": [claim_id]}
     with backend() as client:
         current = client.get(f"/api/claims/{claim_id}").json()
+        run_configuration = (
+            client.get(f"/api/runs/{run_id}").json().get("configuration", {})
+        )
         if current["status"] == "waiting_for_signoff":
             _mark(run_id, claim_id, "handler")
             return {"results": [claim_id]}
         if current["status"] == "waiting":
             client.post(f"/api/claims/{claim_id}/start").raise_for_status()
+            client.post(
+                f"/api/claims/{claim_id}/configuration",
+                json={"configuration": run_configuration},
+            ).raise_for_status()
             current = client.get(f"/api/claims/{claim_id}").json()
+        elif not current.get("configuration"):
+            client.post(
+                f"/api/claims/{claim_id}/configuration",
+                json={"configuration": run_configuration},
+            ).raise_for_status()
+            current = client.get(f"/api/claims/{claim_id}").json()
+        configuration = current.get("configuration") or run_configuration
     _mark(run_id, claim_id, "in_progress")
     status = "in_progress"
     for attempt in range(2):
         try:
             agent.work_claim(
                 claim_id,
-                agent.model(),
+                agent.model(configuration),
                 current.get("thread_id", claim_id),
-                run_id=run_id,
-                evaluation=evaluation,
+                context={
+                    "run_id": run_id,
+                    "evaluation": evaluation,
+                    "configuration": configuration,
+                    "round_id": state.get("round_id") or None,
+                },
             )
             with backend() as client:
                 current = client.get(f"/api/claims/{claim_id}").json()
@@ -165,18 +223,22 @@ def dispatch(
     concurrency: int,
     claim_ids: list[str] | None = None,
     evaluation: bool = False,
+    round_id: str | None = None,
 ) -> dict:
     """Run all waiting and in-progress claims with bounded parallel workers."""
     state: DispatchState = {"run_id": run_id, "results": [], "evaluation": evaluation}
+    if round_id:
+        state["round_id"] = round_id
     if claim_ids:
         state["claim_ids"] = claim_ids
     result = _graph().invoke(state, config={"max_concurrency": concurrency})
     with backend() as client:
-        run = client.get("/api/runs/current").json()
+        run = client.get(f"/api/runs/{run_id}").json()
         statuses: dict[str, int] = {}
-        claims = {
-            claim["claim_id"]: claim for claim in client.get("/api/claims").json()
-        }
+        claims_path = (
+            f"/api/evaluations/{run_id}/claims" if evaluation else "/api/claims"
+        )
+        claims = {claim["claim_id"]: claim for claim in client.get(claims_path).json()}
         for item in run["items"]:
             claim = claims.get(item["claim_id"], {})
             decision = claim.get("decision") or {}
@@ -185,6 +247,8 @@ def dispatch(
                 status = "waiting for sign-off"
             elif item["status"] == "handler":
                 status = "handler"
+            elif item["status"] == "stopped":
+                status = "stopped"
             statuses[status] = statuses.get(status, 0) + 1
         summary = ", ".join(
             f"{count} {status}" for status, count in sorted(statuses.items())
