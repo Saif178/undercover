@@ -11,6 +11,7 @@
     "dev:backend": "uv run -m backend",
     "dev:agent": "uv run -m agent.service",
     "dev:dashboard": "vite dashboard",
+    "seed": "uv run --env-file .env python -c \"from backend.main import seed; seed()\"",
     "format": "uv run ruff format && prettier --write -u dashboard e2e *.config.*",
     "check": "npm run check:python && npm run check:ts && npm run e2e",
     "check:python": "uv run ruff format --check && uv run ruff check && pyright && uv run pytest -q",

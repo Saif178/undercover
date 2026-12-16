@@ -1,10 +1,30 @@
 import { createServer } from "node:http";
 
 const backend = "http://127.0.0.1:8000";
+let lastCall = null;
 
 const server = createServer(async (request, response) => {
   if (request.url === "/health") {
     response.writeHead(200).end("ok");
+    return;
+  }
+  if (request.method === "GET" && request.url === "/calls") {
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(lastCall));
+    return;
+  }
+  if (
+    request.method === "POST" &&
+    (request.url === "/dispatch" || request.url === "/evaluations")
+  ) {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    lastCall = {
+      path: request.url,
+      body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+    };
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ accepted: true }));
     return;
   }
   if (request.method === "POST" && request.url?.endsWith("/resume")) {

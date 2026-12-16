@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -47,54 +48,6 @@ def test_reference_tools_return_sections_and_record_reads(monkeypatch):
     assert "UnderCover Claims Handling Manual" not in context
 
 
-def test_queue_run_respects_cap_and_recovers_failures(monkeypatch):
-    api.seed()
-    client = TestClient(api.app)
-    monkeypatch.setattr(main, "backend", lambda: TestClient(api.app))
-    monkeypatch.setattr(main, "select_order", lambda ids, llm: ids)
-    work_calls: dict[str, int] = {}
-    thread_ids: dict[str, list[str]] = {}
-
-    def work(claim_id, llm, thread_id=None):
-        work_calls[claim_id] = work_calls.get(claim_id, 0) + 1
-        thread_ids.setdefault(claim_id, []).append(str(thread_id))
-        if claim_id == "CLM-1002":
-            raise RuntimeError("provider unavailable")
-        client.post(
-            "/api/claims/" + claim_id + "/decision",
-            json={
-                "decision": "approve",
-                "payout": 20,
-                "reason": "Section 3 covers the cost. The receipt supports payment.",
-            },
-        )
-        return "Approved."
-
-    monkeypatch.setattr(main, "work_claim", work)
-    summary = main.run_queue(limit=2, llm=StubModel(messages=iter([])))
-    assert "CLM-1001: approve $20.00" in summary
-    assert work_calls["CLM-1002"] == 2
-    assert len(set(thread_ids["CLM-1002"])) == 2
-    assert client.get("/api/claims/CLM-1002").json()["status"] == "waiting"
-    run = client.get("/api/runs/current").json()
-    assert len(run["items"]) == 2
-    assert (
-        next(item for item in run["items"] if item["claim_id"] == "CLM-1002")["status"]
-        == "handler"
-    )
-    queue = {claim["claim_id"]: claim for claim in client.get("/api/claims").json()}
-    assert queue["CLM-1003"]["status"] == "waiting"
-
-
-def test_dispatcher_order_includes_claims_omitted_by_model():
-    dispatcher = StubModel(messages=iter([AIMessage(content='["CLM-1002"]')]))
-    assert main.select_order(["CLM-1001", "CLM-1002", "CLM-1003"], dispatcher) == [
-        "CLM-1002",
-        "CLM-1001",
-        "CLM-1003",
-    ]
-
-
 def test_claim_worker_uses_a_fresh_thread_and_has_no_payment_tool(monkeypatch):
     api.seed()
     monkeypatch.setattr(main, "backend", lambda: TestClient(api.app))
@@ -118,7 +71,9 @@ def test_claim_worker_uses_a_fresh_thread_and_has_no_payment_tool(monkeypatch):
             configs.append(config)
             return {"messages": [AIMessage(content="done")]}
 
-    monkeypatch.setattr(main, "build_claim_graph", lambda llm: FakeGraph())
+    monkeypatch.setattr(
+        main, "build_claim_graph", lambda llm, thread_id=None: FakeGraph()
+    )
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "stub")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "stub")
     monkeypatch.setenv("LANGFUSE_BASE_URL", "http://langfuse.invalid")
@@ -130,9 +85,110 @@ def test_claim_worker_uses_a_fresh_thread_and_has_no_payment_tool(monkeypatch):
     fake_model = StubModel(messages=iter([]))
     assert main.work_claim("CLM-1001", fake_model) == "done"
     assert main.work_claim("CLM-1002", fake_model) == "done"
-    assert len(set(thread_ids)) == 2
+    assert main.work_claim("CLM-1003", fake_model, run_id="run-9") == "done"
+    assert len(set(thread_ids)) == 3
     assert configs[0]["metadata"]["langfuse_session_id"] == "CLM-1001:CLM-1001"
     assert configs[1]["metadata"]["langfuse_session_name"] == "CLM-1002 CLM-1002"
+    assert configs[2]["metadata"]["langfuse_tags"] == ["run-9"]
+
+
+def test_usage_callback_records_openrouter_tokens_and_cost(monkeypatch):
+    api.seed()
+    client = TestClient(api.app)
+    monkeypatch.setattr(main, "backend", lambda: client)
+    message = AIMessage(
+        content="done",
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 4,
+                "cost": 0.025,
+            }
+        },
+    )
+    response = SimpleNamespace(
+        generations=[[SimpleNamespace(message=message)]], llm_output=None
+    )
+    run = client.post(
+        "/api/runs",
+        json={
+            "items": [{"claim_id": "CLM-1001", "description": "Review"}],
+            "concurrency": 3,
+        },
+    ).json()
+    main.UsageCallback("CLM-1001", run["run_id"]).on_llm_end(response)
+    current = client.get("/api/runs/current").json()
+    assert current["model_cost"] == 0.025
+    usage = api.DB.execute(
+        "SELECT input_tokens, output_tokens FROM model_usage WHERE run_id = ?",
+        (run["run_id"],),
+    ).fetchone()
+    assert usage == {"input_tokens": 12, "output_tokens": 4}
+
+
+def test_claim_work_time_excludes_pause_between_graph_invocations(monkeypatch):
+    api.seed()
+    client = TestClient(api.app)
+    monkeypatch.setattr(main, "backend", lambda: client)
+    run = client.post(
+        "/api/runs",
+        json={
+            "items": [{"claim_id": "CLM-1001", "description": "Review"}],
+            "concurrency": 3,
+        },
+    ).json()
+    ticks = iter([10.0, 12.0, 1000.0, 1004.0])
+    monkeypatch.setattr(main, "monotonic", lambda: next(ticks))
+
+    invocations = [0]
+
+    class PausingGraph:
+        def get_state(self, _config):
+            invocations[0] += 1
+            values = {} if invocations[0] == 1 else {"claim_id": "CLM-1001"}
+            return SimpleNamespace(values=values, interrupts=[])
+
+        def invoke(self, _state, **_kwargs):
+            if invocations[0] == 1:
+                return {"__interrupt__": [{"value": {}}]}
+            return {"messages": [AIMessage(content="resumed")]}
+
+    monkeypatch.setattr(
+        main, "build_claim_graph", lambda _llm, thread_id=None: PausingGraph()
+    )
+    fake_model = StubModel(messages=iter([]))
+    main.work_claim("CLM-1001", fake_model, "pause-thread", run_id=run["run_id"])
+    main.work_claim("CLM-1001", fake_model, "pause-thread", run_id=run["run_id"])
+    current = client.get("/api/runs/current").json()
+    assert current["work_seconds"] == 6
+
+
+def test_failed_claim_attempt_still_records_active_work_time(monkeypatch):
+    api.seed()
+    client = TestClient(api.app)
+    monkeypatch.setattr(main, "backend", lambda: client)
+    run = client.post(
+        "/api/runs",
+        json={
+            "items": [{"claim_id": "CLM-1001", "description": "Review"}],
+            "concurrency": 3,
+        },
+    ).json()
+    monkeypatch.setattr(main, "monotonic", iter([10.0, 14.0]).__next__)
+
+    class FailingGraph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={}, interrupts=[])
+
+        def invoke(self, _state, **_kwargs):
+            raise RuntimeError("model attempt failed")
+
+    monkeypatch.setattr(
+        main, "build_claim_graph", lambda _llm, thread_id=None: FailingGraph()
+    )
+    with pytest.raises(RuntimeError, match="model attempt failed"):
+        main.work_claim("CLM-1001", StubModel(messages=iter([])), run_id=run["run_id"])
+    assert client.get("/api/runs/current").json()["work_seconds"] == 4
 
 
 def test_prompt_uses_wording_only_and_model_configuration(monkeypatch):
@@ -141,9 +197,13 @@ def test_prompt_uses_wording_only_and_model_configuration(monkeypatch):
     assert "evals" not in main.SYSTEM_PROMPT.lower()
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.delenv("MODEL_NAME", raising=False)
-    assert main.model().model_name == "deepseek/deepseek-v4.1-flash"
+    default = main.model()
+    assert default.model_name == "openai/gpt-6-luna"
+    assert default.reasoning_effort == "low"
     monkeypatch.setenv("MODEL_NAME", "openrouter/free")
-    assert main.model().model_name == "openrouter/free"
+    override = main.model()
+    assert override.model_name == "openrouter/free"
+    assert override.reasoning_effort is None
 
 
 def test_graph_pays_under_limit_and_resumes_signed_off_claim_once(monkeypatch):
@@ -203,72 +263,6 @@ def test_graph_pays_under_limit_and_resumes_signed_off_claim_once(monkeypatch):
     assert resumed["paid_at"]
 
 
-def test_queue_run_resumes_interrupted_work_and_finishes_old_run(monkeypatch):
-    api.seed()
-    client = TestClient(api.app)
-    monkeypatch.setattr(main, "backend", lambda: client)
-    monkeypatch.setattr(main, "select_order", lambda ids, llm: ids)
-    monkeypatch.setattr(api, "notify_agent_resume", lambda claim_id, handler: None)
-    client.post("/api/claims/CLM-1001/start")
-    client.post("/api/claims/CLM-1002/start")
-    client.post(
-        "/api/claims/CLM-1002/decision",
-        json={
-            "decision": "approve",
-            "payout": 1200,
-            "reason": "Section 3 covers this expense. The receipt supports payment.",
-        },
-    )
-    client.post("/api/claims/CLM-1002/signoff", json={"handler": "Dana"})
-    original = {
-        claim_id: client.get(f"/api/claims/{claim_id}").json()
-        for claim_id in ("CLM-1001", "CLM-1002")
-    }
-    run = client.post(
-        "/api/runs",
-        json={
-            "items": [
-                {"claim_id": claim_id, "description": "Resume"} for claim_id in original
-            ]
-        },
-    ).json()
-    for claim_id in original:
-        client.post(
-            f"/api/runs/{run['run_id']}/items/{claim_id}",
-            json={"status": "in_progress"},
-        )
-    resumed = []
-
-    def resume(claim_id, llm, thread_id=None):
-        resumed.append((claim_id, thread_id))
-        if claim_id == "CLM-1001":
-            client.post(
-                "/api/claims/CLM-1001/decision",
-                json={
-                    "decision": "decline",
-                    "payout": 0,
-                    "reason": (
-                        "Section 5 excludes this event. The records "
-                        "support that result."
-                    ),
-                },
-            )
-        else:
-            client.post("/api/claims/CLM-1002/pay", json={"amount": 1200})
-        return "resumed"
-
-    monkeypatch.setattr(main, "work_claim", resume)
-    main.run_queue(limit=0, llm=StubModel(messages=iter([])))
-    assert {claim_id for claim_id, _ in resumed} == set(original)
-    for claim_id, old_claim in original.items():
-        updated = client.get(f"/api/claims/{claim_id}").json()
-        assert updated["attempts"] == old_claim["attempts"]
-        assert updated["thread_id"] == old_claim["thread_id"]
-    old_run = api.get_run(run["run_id"])
-    assert old_run is not None
-    assert old_run["status"] == "complete"
-
-
 def test_graph_restart_resumes_saved_tool_step_without_new_attempt(monkeypatch):
     api.seed()
     client = TestClient(api.app)
@@ -319,7 +313,7 @@ def test_graph_restart_resumes_saved_tool_step_without_new_attempt(monkeypatch):
         RestartModel, "with_structured_output", with_output, raising=False
     )
     graph_config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
-    first_graph = main.build_claim_graph(stub)
+    first_graph = main.build_claim_graph(stub, thread_id)
     first_graph.invoke(
         {
             "messages": [AIMessage(content="Review the claim.")],
@@ -332,7 +326,7 @@ def test_graph_restart_resumes_saved_tool_step_without_new_attempt(monkeypatch):
     )
     snapshot = first_graph.get_state(graph_config)
     assert snapshot.next == ("tools",)
-    restarted_graph = main.build_claim_graph(stub)
+    restarted_graph = main.build_claim_graph(stub, thread_id)
     restarted_graph.invoke(None, graph_config, durability="sync")
     result = client.get("/api/claims/CLM-1001").json()
     assert result["attempts"] == attempts

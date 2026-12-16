@@ -69,3 +69,28 @@ def test_agent_service_main_loads_env_and_uses_configured_port(monkeypatch):
     monkeypatch.setenv("UNDERCOVER_AGENT_PORT", "8003")
     service.main()
     assert calls[0]["port"] == 8003
+
+
+def test_dispatch_start_is_nonblocking_and_rejects_a_second_run(monkeypatch):
+    service.RUN_ACTIVE["value"] = False
+    monkeypatch.setattr(service.dispatcher, "new_run", lambda concurrency: "run-1")
+    threads = []
+
+    class BackgroundThread:
+        def __init__(self, target, args, daemon):
+            self.target = target
+            self.args = args
+            self.daemon = daemon
+
+        def start(self):
+            threads.append((self.target, self.args))
+
+    monkeypatch.setattr(service.threading, "Thread", BackgroundThread)
+    client = TestClient(service.app)
+    response = client.post("/dispatch", json={"concurrency": 4})
+    assert response.json() == {"run_id": "run-1", "status": "in_progress"}
+    assert threads[0][1] == ("run-1", 4)
+    assert client.post("/dispatch", json={"concurrency": 2}).status_code == 409
+    monkeypatch.setattr(service.dispatcher, "dispatch", lambda run_id, n: None)
+    service.run_dispatch("run-1", 4)
+    assert service.RUN_ACTIVE["value"] is False

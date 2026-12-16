@@ -2,6 +2,8 @@
 
 import runpy
 
+import pytest
+
 from agent import main
 
 
@@ -17,14 +19,10 @@ def test_package_entry_point_calls_main(monkeypatch):
     assert called
 
 
-def test_cli_runs_full_and_capped_queues(monkeypatch):
-    calls = []
-    monkeypatch.setattr(main, "run_queue", lambda limit: calls.append(limit) or "done")
+def test_cli_requires_a_named_claim(monkeypatch):
     monkeypatch.setattr(main.sys, "argv", ["agent"])
-    main.main()
-    monkeypatch.setattr(main.sys, "argv", ["agent", "--limit", "5"])
-    main.main()
-    assert calls == [None, 5]
+    with pytest.raises(SystemExit, match="CLM-1001"):
+        main.main()
 
 
 def test_cli_runs_one_named_claim(monkeypatch):

@@ -19,7 +19,9 @@ Our goal is to handle claims straight through, as accurately as our handlers do.
 
 ## Working the queue
 
-The agent plans the order of waiting claims and works each claim in its own graph thread. It saves progress after every step so a restart can carry on from the saved step without counting a new attempt. A failed claim starts a fresh attempt; the queue continues and a stopped queue run is completed the next time the agent runs.
+The dispatcher works every waiting claim and every claim left in progress, oldest submitted first, with up to N claim agents at once. It uses no model to choose work. Each claim runs in its own graph thread and saves progress after every step, so a later dispatch resumes from the saved step without counting a new attempt. A dispatch skips a claim the service is already resuming after sign-off.
+
+A rate limit or timeout retries the same claim attempt from its last saved step. If those retries run out, the claim stays in progress for the next dispatch. Any other failure resets the claim and the dispatch tries it once more; a second failure leaves it for a handler. One failed claim does not stop the dispatch, and the system never decides or pays a claim twice. Only one dispatch or evaluation can run at a time.
 
 When an approved payout is over the limit, the agent keeps its decision and waits for a handler. The handler signs off in the dashboard. Once saved, the claim returns to in progress and the agent resumes its thread, records the payment and finishes the claim. If the agent service is away, the sign-off remains saved and the queue run resumes the claim later. Approved payouts at or below the limit go through the same payment step without waiting for a handler.
 
@@ -28,7 +30,11 @@ When an approved payout is over the limit, the agent keeps its decision and wait
 - The queue, with where each claim stands: waiting, in progress, waiting for sign-off or decided.
 - Each claim in full, with the agent's decision and its reasons.
 - What the agent is doing on a claim while it works, step by step.
-- The agent's instructions, read only.
+- The claim agent's instructions, read only.
+- A dispatch's claims and statuses, plus a summary of its decisions, approvals waiting for sign-off, claims needing a handler, model cost and working time.
+- A Scoreboard of evaluations with decision accuracy, accuracy within one dollar, mistake cost, straight-through rate, model cost and time; each result opens to the claim comparisons and claim copy.
+
+Handlers can start a dispatch from the queue page and choose N from 1 to 25, starting at 3. They can start an evaluation on the Scoreboard for either the evaluation set or the held-out set, using all claims or its five `tiny` claims.
 
 ## Rules
 
@@ -39,7 +45,7 @@ When an approved payout is over the limit, the agent keeps its decision and wait
 
 ## Our records
 
-Everything is in `data/`, described in `data/README.md`: the claims queue, the policies, the customers, the plans, the handlers, the policy wording and the claims manual. The held-out claims in `data/evals/` are for checking the agent later and stay out of the queue.
+Everything is in `data/`, described in `data/README.md`: the claims queue, the policies, the customers, the plans, the handlers, the policy wording and the claims manual. Evaluation and held-out labels stay in backend answer-key tables and out of claim operations. Evaluations use isolated claim copies that never enter the queue or dispatch work; a held approval is counted as finished and cannot be signed off.
 
 ## Not for now
 

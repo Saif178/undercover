@@ -99,7 +99,6 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     if (url.pathname === "/api/instructions")
       return route.fulfill({
         json: {
-          queue_instructions: "Plan waiting claims in an efficient order.",
           claim_instructions:
             "Follow policy wording and manual. Never pay claims.",
         },
@@ -158,7 +157,7 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     page.getByText("CLM-0412 · Checked bag arrived late"),
   ).toBeVisible();
   await expect(page.getByText("Trip: Rome, Italy")).toBeVisible();
-  await expect(page.getByText("Agent run")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Dispatch" })).toBeVisible();
   await expect(page.getByText("CLM-1001: approve $1,200.00")).toBeVisible();
   await expect(
     page.getByText("Read manual section 6. Working out the payout."),
@@ -178,9 +177,6 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   await page.getByRole("button", { name: "Sign off" }).click();
   await expect(
     page.getByText(/Paid \$1,200.00 by Claims handler/),
-  ).toBeVisible();
-  await expect(
-    page.getByText("Plan waiting claims in an efficient order."),
   ).toBeVisible();
   await expect(
     page.getByText("Follow policy wording and manual. Never pay claims."),
@@ -221,4 +217,101 @@ test("a dashboard sign-off reaches the agent stand-in and records payment", asyn
   expect(claim.paid_amount).toBe(1200);
   expect(claim.paid_by).toBe("Claims handler");
   expect(claim.paid_at).toBeTruthy();
+});
+
+test("dispatch and evaluation choices reach the agent service stand-in", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByLabel("Claim agents at once").fill("2");
+  const dispatchResponse = page.waitForResponse((response) =>
+    response.url().endsWith("/api/dispatch"),
+  );
+  await page.getByRole("button", { name: "Start dispatch" }).click();
+  const dispatchResult = await dispatchResponse;
+  expect(dispatchResult.ok(), await dispatchResult.text()).toBeTruthy();
+  await expect
+    .poll(async () => {
+      const response = await request.get("http://127.0.0.1:8003/calls");
+      const calls = (await response.json()) as {
+        body: Record<string, unknown>;
+      } | null;
+      return calls?.body ?? null;
+    })
+    .toEqual({ concurrency: 2 });
+
+  await page.getByRole("button", { name: "Scoreboard" }).click();
+  await page.getByLabel("Set").selectOption("held_out");
+  await page.getByLabel("Claims").selectOption("tiny");
+  await page.getByLabel("Claim agents at once").fill("5");
+  await page.getByRole("button", { name: "Start evaluation" }).click();
+  await expect
+    .poll(async () => {
+      const response = await request.get("http://127.0.0.1:8003/calls");
+      const calls = (await response.json()) as {
+        body: Record<string, unknown>;
+      };
+      return calls.body;
+    })
+    .toEqual({ dataset: "held_out", size: "tiny", concurrency: 5 });
+});
+
+test("Scoreboard shows an evaluation played out through the backend API", async ({
+  page,
+  request,
+}) => {
+  const api = "http://127.0.0.1:8000/api";
+  const queueResponseBefore = await request.get(`${api}/claims`);
+  const queueBefore = (await queueResponseBefore.json()) as unknown[];
+  const created = await request.post(`${api}/evaluations/create`, {
+    data: { dataset: "queue", size: "tiny", concurrency: 3 },
+  });
+  expect(created.ok()).toBeTruthy();
+  const evaluation = (await created.json()) as {
+    run_id: string;
+    claim_ids: string[];
+  };
+
+  for (const claimId of evaluation.claim_ids) {
+    const result = (await (
+      await request.get(`${api}/evaluations/${evaluation.run_id}`)
+    ).json()) as {
+      claims: {
+        claim: { claim_id: string };
+        handler: { decision: string; payout: number };
+      }[];
+    };
+    const expected = result.claims.find(
+      (item) => item.claim.claim_id === claimId,
+    )?.handler;
+    expect(expected).toBeDefined();
+    if (!expected) throw new Error(`Missing handler result for ${claimId}`);
+    await request.post(`${api}/claims/${claimId}/start`);
+    const decision = await request.post(`${api}/claims/${claimId}/decision`, {
+      data: {
+        decision: expected.decision,
+        payout: expected.payout,
+        reason:
+          "Section 3 supports this outcome. The records support the amount.",
+      },
+    });
+    expect(decision.ok()).toBeTruthy();
+  }
+  await request.post(`${api}/runs/${evaluation.run_id}/complete`, {
+    data: { message: "Evaluation completed." },
+  });
+  const queueResponseAfter = await request.get(`${api}/claims`);
+  const queueAfter = (await queueResponseAfter.json()) as unknown[];
+  expect(queueAfter).toHaveLength(queueBefore.length);
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Scoreboard" }).click();
+  await page
+    .getByRole("button", { name: /queue · tiny · N=3 · complete/ })
+    .click();
+  await expect(page.getByText("Decision accuracy")).toBeVisible();
+  await expect(page.getByText("Accuracy within $1")).toBeVisible();
+  await expect(page.getByText("Cost of mistakes")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Open claim" })).toHaveCount(5);
 });

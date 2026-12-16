@@ -123,12 +123,11 @@ it("renders queue, claim details, all queue states, activity and read-only instr
   );
   render(<App />);
   expect(await screen.findByText("CLM-1001")).toBeDefined();
-  expect(await screen.findByText("Agent run")).toBeDefined();
+  expect(await screen.findByText("Dispatch")).toBeDefined();
   expect(screen.getByText(/Review claim/)).toBeDefined();
   const runPlan = screen.getByLabelText("Current agent run");
   for (const status of ["to do", "in progress", "done", "handler"])
     expect(within(runPlan).getByText(status)).toBeDefined();
-  expect(screen.getByText("Choose and order waiting claims.")).toBeDefined();
   expect(
     screen.getByText("Follow policy wording and claims manual."),
   ).toBeDefined();
@@ -228,7 +227,7 @@ it("refreshes the active run while the queue is open", async () => {
     await Promise.resolve();
     await Promise.resolve();
   });
-  expect(screen.getByText("Agent run")).toBeDefined();
+  expect(screen.getByText("Dispatch")).toBeDefined();
   const previousCalls = fetchMock.mock.calls.length;
   status = "done";
   await act(async () => {
@@ -238,4 +237,115 @@ it("refreshes the active run while the queue is open", async () => {
   expect(
     within(screen.getByLabelText("Current agent run")).getByText("done"),
   ).toBeDefined();
+});
+
+it("starts a dispatch with the selected concurrency", async () => {
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const path = pathOf(input);
+    let value: unknown = null;
+    if (path === "/api/claims") value = [claim()];
+    if (path === "/api/instructions") {
+      value = {
+        queue_instructions: "Dispatch claims.",
+        claim_instructions: "Claim.",
+      };
+    }
+    return Promise.resolve(new Response(JSON.stringify(value)));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  const input = await screen.findByLabelText("Claim agents at once");
+  fireEvent.change(input, { target: { value: "5" } });
+  fireEvent.click(screen.getByRole("button", { name: "Start dispatch" }));
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/dispatch",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ concurrency: 5 }),
+      }),
+    );
+  });
+});
+
+it("starts and reviews an evaluation on the Scoreboard", async () => {
+  const evaluation = {
+    run_id: "eval-1",
+    status: "complete",
+    concurrency: 5,
+    dataset: "held_out",
+    size: "tiny",
+    model: "openai/gpt-6-luna",
+    reasoning_effort: "low",
+    summary: "Complete",
+    items: [],
+    metrics: {
+      decision_accuracy: 0.8,
+      accuracy: 0.6,
+      cost_of_mistakes: 100,
+      straight_through: 0.8,
+      model_cost_per_claim: 0.01,
+      time_per_claim: 2,
+      run_seconds: 10,
+    },
+    claims: [
+      {
+        claim: { claim_id: "CLM-COPY-1", status: "decided" },
+        agent: { decision: "approve", payout: 90, reason: "Agent." },
+        handler: { decision: "approve", payout: 90, reason: "Handler." },
+        decision_accuracy: true,
+        accuracy: true,
+        mistake_cost: 0,
+      },
+    ],
+  };
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const path = pathOf(input);
+    let value: unknown = null;
+    if (path === "/api/claims") value = [claim()];
+    if (path === "/api/claims/CLM-COPY-1")
+      value = { ...claim("decided"), evaluation_id: "eval-1" };
+    if (path === "/api/instructions")
+      value = { queue_instructions: "Dispatch.", claim_instructions: "Claim." };
+    if (path === "/api/evaluations") value = [evaluation];
+    if (path === "/api/evaluations/eval-1") value = evaluation;
+    return Promise.resolve(new Response(JSON.stringify(value)));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Scoreboard" }));
+  fireEvent.change(await screen.findByLabelText("Set"), {
+    target: { value: "held_out" },
+  });
+  fireEvent.change(screen.getByLabelText("Claims"), {
+    target: { value: "tiny" },
+  });
+  fireEvent.change(screen.getByLabelText("Claim agents at once"), {
+    target: { value: "5" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Start evaluation" }));
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/evaluations/start",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          dataset: "held_out",
+          size: "tiny",
+          concurrency: 5,
+        }),
+      }),
+    );
+  });
+  fireEvent.click(
+    await screen.findByRole("button", { name: /held_out · tiny/ }),
+  );
+  expect(await screen.findByText("Decision accuracy")).toBeDefined();
+  expect(screen.getByText("Cost of mistakes")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Open claim" }));
+  expect(await screen.findByText("The flight was delayed.")).toBeDefined();
+  expect(
+    screen.getByText("Evaluation claim. Handler actions are unavailable."),
+  ).toBeDefined();
+  expect(screen.queryByRole("button", { name: "Sign off" })).toBeNull();
 });

@@ -94,7 +94,7 @@ def test_backend_entrypoint_loads_environment_and_starts_server(monkeypatch):
 
 def test_reseeding_restores_operational_claims_and_clears_runs():
     client.post("/api/claims/CLM-1001/start")
-    client.post("/api/runs", json={"items": []})
+    client.post("/api/runs", json={"items": [], "concurrency": 3})
     main.seed()
     claim = client.get("/api/claims/CLM-1001").json()
     assert claim["status"] == "waiting"
@@ -105,7 +105,7 @@ def test_reseeding_restores_operational_claims_and_clears_runs():
 
 def test_startup_seed_does_not_overwrite_persisted_claims_or_runs():
     client.post("/api/claims/CLM-1001/start")
-    run = client.post("/api/runs", json={"items": []}).json()
+    run = client.post("/api/runs", json={"items": [], "concurrency": 3}).json()
     main.seed(reset=False)
     assert client.get("/api/claims/CLM-1001").json()["status"] == "in_progress"
     assert client.get("/api/runs/current").json()["run_id"] == run["run_id"]
@@ -294,7 +294,8 @@ def test_run_plan_and_item_status_are_persisted_in_order():
             "items": [
                 {"claim_id": "CLM-1002", "description": "Review second"},
                 {"claim_id": "CLM-1001", "description": "Review first"},
-            ]
+            ],
+            "concurrency": 3,
         },
     ).json()
     assert [item["claim_id"] for item in created["items"]] == ["CLM-1002", "CLM-1001"]
@@ -302,13 +303,132 @@ def test_run_plan_and_item_status_are_persisted_in_order():
         f"/api/runs/{created['run_id']}/items/CLM-1002", json={"status": "done"}
     ).json()
     assert updated["items"][0]["status"] == "done"
-    assert client.get("/api/runs/current").json() == updated
+    current = client.get("/api/runs/current").json()
+    assert current["run_id"] == updated["run_id"]
+    assert current["model_cost"] == 0
+    assert current["work_seconds"] == 0
     assert (
         client.post(
             f"/api/runs/{created['run_id']}/complete", json={"message": "Two reviewed."}
         ).json()["status"]
         == "complete"
     )
+
+
+def test_model_usage_is_attributed_and_included_in_run_totals():
+    run = client.post(
+        "/api/runs",
+        json={
+            "items": [{"claim_id": "CLM-1001", "description": "Review"}],
+            "concurrency": 3,
+        },
+    ).json()
+    response = client.post(
+        "/api/model-usage",
+        json={
+            "claim_id": "CLM-1001",
+            "run_id": run["run_id"],
+            "model": "openai/gpt-6-luna",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cost": 0.03,
+            "seconds": 4.5,
+        },
+    )
+    assert response.json() == {"status": "recorded"}
+    current = client.get("/api/runs/current").json()
+    assert current["model_cost"] == 0.03
+    assert current["work_seconds"] == 4.5
+
+
+def test_model_usage_stores_standalone_call_without_a_run():
+    response = client.post(
+        "/api/model-usage",
+        json={
+            "claim_id": "CLM-1001",
+            "run_id": None,
+            "model": "openai/gpt-6-luna",
+            "input_tokens": 12,
+            "output_tokens": 5,
+            "cost": 0.01,
+            "seconds": 1.0,
+        },
+    )
+    assert response.status_code == 200
+    assert client.get("/api/runs/current").json() is None
+
+
+def test_tiny_evaluation_uses_isolated_copies_and_scores_from_private_labels():
+    queue_count = len(client.get("/api/claims").json())
+    created = client.post(
+        "/api/evaluations/create",
+        json={"dataset": "queue", "size": "tiny", "concurrency": 3},
+    )
+    assert created.status_code == 200
+    evaluation_id = created.json()["run_id"]
+    copies = client.get(f"/api/evaluations/{evaluation_id}/claims").json()
+    assert len(copies) == 5
+    assert len(client.get("/api/claims").json()) == queue_count
+    assert (
+        "handler_decision"
+        not in client.get(f"/api/claims/{copies[0]['claim_id']}").json()
+    )
+    assert (
+        client.post(
+            "/api/evaluations/create",
+            json={"dataset": "held_out", "size": "tiny", "concurrency": 5},
+        ).status_code
+        == 409
+    )
+
+    for copy in copies:
+        claim_id = copy["claim_id"]
+        assert client.post(f"/api/claims/{claim_id}/start").status_code == 200
+        scored = client.get(f"/api/evaluations/{evaluation_id}").json()
+        expected = next(
+            item["handler"]
+            for item in scored["claims"]
+            if item["claim"]["claim_id"] == claim_id
+        )
+        decided = client.post(
+            f"/api/claims/{claim_id}/decision",
+            json={
+                "decision": expected["decision"],
+                "payout": expected["payout"],
+                "reason": (
+                    "Section 3 supports this outcome. "
+                    "The claim record supports the amount."
+                ),
+            },
+        )
+        assert decided.status_code == 200
+
+    result = client.get(f"/api/evaluations/{evaluation_id}").json()
+    assert result["metrics"]["decision_accuracy"] == 1
+    assert result["metrics"]["accuracy"] == 1
+    assert result["metrics"]["cost_of_mistakes"] == 0
+    assert (
+        client.post(
+            f"/api/claims/{copies[0]['claim_id']}/signoff", json={"handler": "Dana"}
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            f"/api/claims/{copies[0]['claim_id']}/pay", json={"amount": 0}
+        ).status_code
+        == 409
+    )
+    assert len(client.get("/api/claims").json()) == queue_count
+    client.post(f"/api/runs/{evaluation_id}/complete", json={"message": "Done."})
+    held_out = client.post(
+        "/api/evaluations/create",
+        json={"dataset": "held_out", "size": "tiny", "concurrency": 5},
+    ).json()
+    held_out_copies = client.get(f"/api/evaluations/{held_out['run_id']}/claims").json()
+    assert len(held_out_copies) == 5
+    assert all(copy["evaluation_id"] == held_out["run_id"] for copy in held_out_copies)
+    assert len(client.get("/api/claims").json()) == queue_count
 
 
 def test_reference_search_read_and_evidence_recording():
@@ -330,10 +450,10 @@ def test_reference_search_read_and_evidence_recording():
     assert evidence["evidence_read"] == ["Read manual section 4. Working a claim."]
 
 
-def test_instructions_expose_separate_queue_and_claim_prompts():
+def test_instructions_expose_claim_prompt_only():
     instructions = client.get("/api/instructions").json()
-    assert "JSON array" in instructions["queue_instructions"]
     assert "claims manual" in instructions["claim_instructions"]
+    assert "queue_instructions" not in instructions
 
 
 def test_parallel_evidence_updates_are_serialized():

@@ -1,0 +1,220 @@
+"""No-model dispatcher for independent durable claim workers."""
+
+import operator
+import uuid
+from typing import Annotated, TypedDict
+
+import httpx
+from langchain_core.exceptions import ModelRateLimitError, ModelTimeoutError
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy, Send
+
+from agent import main as agent
+
+BACKEND_URL = "http://localhost:8000"
+
+
+class DispatchState(TypedDict, total=False):
+    """Claims and worker results for one dispatch graph invocation."""
+
+    run_id: str
+    claims: list[dict]
+    results: Annotated[list[str], operator.add]
+    claim_ids: list[str]
+    evaluation: bool
+
+
+def backend() -> httpx.Client:
+    """Return a client for backend dispatch operations."""
+    return httpx.Client(base_url=BACKEND_URL, timeout=60)
+
+
+def list_claims(state: DispatchState) -> dict:
+    """Select eligible claims oldest submitted first."""
+    with backend() as client:
+        run_id = state.get("run_id", "")
+        path = (
+            f"/api/evaluations/{run_id}/claims"
+            if state.get("evaluation")
+            else "/api/claims"
+        )
+        claims = client.get(path).json()
+    eligible = [
+        claim for claim in claims if claim["status"] in ("waiting", "in_progress")
+    ]
+    with agent.ACTIVE_CLAIMS_LOCK:
+        active_claims = agent.ACTIVE_CLAIMS.copy()
+    eligible = [claim for claim in eligible if claim["claim_id"] not in active_claims]
+    if state.get("claim_ids"):
+        allowed = set(state.get("claim_ids", []))
+        eligible = [claim for claim in eligible if claim["claim_id"] in allowed]
+    return {"claims": sorted(eligible, key=lambda claim: claim["submitted_on"])}
+
+
+def fan_out(state: DispatchState) -> list[Send]:
+    """Send one independent task to the worker node for each claim."""
+    return [
+        Send(
+            "work_claim",
+            {
+                "run_id": state.get("run_id", ""),
+                "claims": [claim],
+                "evaluation": state.get("evaluation", False),
+            },
+        )
+        for claim in state.get("claims", [])
+    ]
+
+
+def _mark(run_id: str, claim_id: str, status: str) -> None:
+    with backend() as client:
+        client.post(
+            f"/api/runs/{run_id}/items/{claim_id}", json={"status": status}
+        ).raise_for_status()
+
+
+def work_one(state: DispatchState) -> dict:
+    """Work one claim while isolating errors from other workers."""
+    claim = state.get("claims", [{}])[0]
+    claim_id = claim["claim_id"]
+    run_id = state.get("run_id", "")
+    evaluation = state.get("evaluation", False)
+    with agent.ACTIVE_CLAIMS_LOCK:
+        if claim_id in agent.ACTIVE_CLAIMS:
+            _mark(run_id, claim_id, "in_progress")
+            return {"results": [claim_id]}
+    with backend() as client:
+        current = client.get(f"/api/claims/{claim_id}").json()
+        if current["status"] == "waiting_for_signoff":
+            _mark(run_id, claim_id, "handler")
+            return {"results": [claim_id]}
+        if current["status"] == "waiting":
+            client.post(f"/api/claims/{claim_id}/start").raise_for_status()
+            current = client.get(f"/api/claims/{claim_id}").json()
+    _mark(run_id, claim_id, "in_progress")
+    status = "in_progress"
+    for attempt in range(2):
+        try:
+            agent.work_claim(
+                claim_id,
+                agent.model(),
+                current.get("thread_id", claim_id),
+                run_id=run_id,
+                evaluation=evaluation,
+            )
+            with backend() as client:
+                current = client.get(f"/api/claims/{claim_id}").json()
+            status = (
+                "done"
+                if evaluation
+                else (
+                    "handler"
+                    if current["status"] == "waiting_for_signoff"
+                    else ("done" if current.get("decision") else "in_progress")
+                )
+            )
+            break
+        except Exception as error:
+            if isinstance(error, (ModelRateLimitError, ModelTimeoutError)):
+                raise
+            with backend() as client:
+                current = client.get(f"/api/claims/{claim_id}").json()
+                if current.get("decision"):
+                    status = "done"
+                    break
+                client.post(
+                    f"/api/claims/{claim_id}/retry", json={"attempt": attempt + 1}
+                ).raise_for_status()
+                current = client.get(f"/api/claims/{claim_id}").json()
+                if attempt == 1:
+                    status = "handler"
+    _mark(run_id, claim_id, status)
+    return {"results": [claim_id]}
+
+
+def _graph():
+    """Compile the lab-style list, fan-out and worker graph."""
+
+    def retry_exhausted(state: DispatchState) -> dict:
+        """Keep an exhausted transient failure in progress for a later dispatch."""
+        claim = state.get("claims", [{}])[0]
+        _mark(state.get("run_id", ""), claim["claim_id"], "in_progress")
+        return {"results": [claim["claim_id"]]}
+
+    graph = StateGraph(DispatchState)
+    graph.add_node("list_claims", list_claims)
+    graph.add_node(
+        "work_claim",
+        work_one,
+        retry_policy=RetryPolicy(
+            max_attempts=3,
+            initial_interval=2,
+            backoff_factor=2,
+            retry_on=(ModelRateLimitError, ModelTimeoutError),
+        ),
+        error_handler=retry_exhausted,
+    )
+    graph.add_edge(START, "list_claims")
+    graph.add_conditional_edges("list_claims", fan_out, ["work_claim"])
+    graph.add_edge("work_claim", END)
+    return graph.compile()
+
+
+def dispatch(
+    run_id: str,
+    concurrency: int,
+    claim_ids: list[str] | None = None,
+    evaluation: bool = False,
+) -> dict:
+    """Run all waiting and in-progress claims with bounded parallel workers."""
+    state: DispatchState = {"run_id": run_id, "results": [], "evaluation": evaluation}
+    if claim_ids:
+        state["claim_ids"] = claim_ids
+    result = _graph().invoke(state, config={"max_concurrency": concurrency})
+    with backend() as client:
+        run = client.get("/api/runs/current").json()
+        statuses: dict[str, int] = {}
+        claims = {
+            claim["claim_id"]: claim for claim in client.get("/api/claims").json()
+        }
+        for item in run["items"]:
+            claim = claims.get(item["claim_id"], {})
+            decision = claim.get("decision") or {}
+            status = decision.get("decision", "in progress")
+            if claim.get("status") == "waiting_for_signoff":
+                status = "waiting for sign-off"
+            elif item["status"] == "handler":
+                status = "handler"
+            statuses[status] = statuses.get(status, 0) + 1
+        summary = ", ".join(
+            f"{count} {status}" for status, count in sorted(statuses.items())
+        )
+        client.post(
+            f"/api/runs/{run_id}/complete",
+            json={"message": summary or "No claims to work."},
+        ).raise_for_status()
+        if evaluation:
+            client.post(f"/api/evaluations/{run_id}/clear").raise_for_status()
+        return {"run_id": run_id, "worked": result.get("results", [])}
+
+
+def new_run(concurrency: int) -> str:
+    """Create a run record for all eligible queue claims."""
+    with backend() as client:
+        claims = client.get("/api/claims").json()
+        eligible = [
+            claim for claim in claims if claim["status"] in ("waiting", "in_progress")
+        ]
+        run = client.post(
+            "/api/runs",
+            json={
+                "items": [
+                    {"claim_id": claim["claim_id"], "description": "Review claim"}
+                    for claim in eligible
+                ],
+                "run_id": str(uuid.uuid4()),
+                "concurrency": concurrency,
+            },
+        )
+        run.raise_for_status()
+        return run.json()["run_id"]

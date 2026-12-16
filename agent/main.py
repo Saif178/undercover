@@ -2,14 +2,13 @@
 
 import json
 import os
-import re
 import sys
+import threading
 import uuid
+from time import monotonic
 from typing import Annotated, Any, Literal, TypedDict, cast
 
 import httpx
-import psycopg
-from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -24,19 +23,14 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command, interrupt
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field, SecretStr
 
 BACKEND_URL = "http://localhost:8000"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
-MIN_ORDERED_CLAIMS = 2
-MAX_ATTEMPTS = 2
-LIMIT_ARGUMENT_COUNT = 3
+DEFAULT_MODEL = "openai/gpt-6-luna"
 MAX_MODEL_CALLS = 30
-QUEUE_PROMPT = (
-    "You plan a queue of independent travel insurance claim reviews. Return only a "
-    "JSON array of claim IDs in the order you choose. Include every supplied ID once."
-)
+CLAIM_ARGUMENT_COUNT = 2
 CLAIM_PROMPT = (
     "You are the UnderCover claims agent. Work only from the selected claim, the "
     "policy wording and the claims manual returned by backend tools. Search for and "
@@ -50,9 +44,7 @@ CLAIM_PROMPT = (
     "approval; do not attempt payment through a tool. Payouts over the approval "
     "limit wait for handler sign-off."
 )
-SYSTEM_PROMPT = (
-    f"Queue instructions:\n{QUEUE_PROMPT}\nClaim instructions:\n{CLAIM_PROMPT}"
-)
+SYSTEM_PROMPT = CLAIM_PROMPT
 
 
 class ClaimDecision(BaseModel):
@@ -72,40 +64,56 @@ class ClaimState(TypedDict, total=False):
     decision: dict
     handler: str
     error: str
+    run_id: str | None
+    evaluation: bool
 
 
 class CheckpointerFactory:
-    """Cache the checkpointer and its dedicated Postgres connection."""
+    """Build per-thread savers on a bounded process-wide connection pool."""
 
     def __init__(self) -> None:
-        self.saver: Any = None
-        self.connection: Any = None
+        self.savers: dict[str, Any] = {}
+        self.pool: Any = None
         self.url = ""
-        self.test_saver = InMemorySaver()
+        self.test_savers: dict[str, InMemorySaver] = {}
 
-    def get(self):
+    def get(self, thread_id: str):
         """Return a durable saver for Supabase or an in-memory saver for tests."""
         database_url = os.getenv("DATABASE_URL", "")
         if not database_url:
-            return self.test_saver
-        if self.saver is None or database_url != self.url:
-            self.connection = cast(
-                Any,
-                psycopg.connect(
-                    database_url,
-                    autocommit=True,
-                    prepare_threshold=0,
-                    row_factory=cast(Any, dict_row),
-                    options="-c search_path=undercover",
-                ),
+            if thread_id not in self.test_savers:
+                self.test_savers[thread_id] = InMemorySaver()
+            return self.test_savers[thread_id]
+        if self.pool is None or database_url != self.url:
+            self.pool = ConnectionPool(
+                database_url,
+                min_size=1,
+                max_size=4,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": cast(Any, dict_row),
+                    "options": "-c search_path=undercover",
+                },
+                open=True,
             )
-            self.saver = PostgresSaver(self.connection)
-            self.saver.setup()
+            PostgresSaver(self.pool).setup()
             self.url = database_url
-        return self.saver
+        if thread_id not in self.savers:
+            self.savers[thread_id] = PostgresSaver(self.pool)
+        return self.savers[thread_id]
+
+    def delete(self, thread_id: str) -> None:
+        """Clear saved evaluation progress after a copy has been scored."""
+        if thread_id in self.test_savers:
+            self.test_savers[thread_id].delete_thread(thread_id)
+        elif thread_id in self.savers:
+            self.savers[thread_id].delete_thread(thread_id)
 
 
 CHECKPOINTERS = CheckpointerFactory()
+ACTIVE_CLAIMS: set[str] = set()
+ACTIVE_CLAIMS_LOCK = threading.Lock()
 
 
 def backend() -> httpx.Client:
@@ -204,7 +212,7 @@ def model() -> ChatOpenAI:
     )
 
 
-def tracing_callback(claim_id: str, thread_id: str):
+def tracing_callback(claim_id: str, thread_id: str, run_id: str | None = None):
     """Create the Langfuse callback for one claim and durable thread."""
     if not all(
         os.getenv(name)
@@ -216,6 +224,40 @@ def tracing_callback(claim_id: str, thread_id: str):
     ):
         return None
     return CallbackHandler()
+
+
+class UsageCallback(BaseCallbackHandler):
+    """Persist model usage reported with each provider reply."""
+
+    def __init__(self, claim_id: str, run_id: str | None) -> None:
+        self.claim_id = claim_id
+        self.run_id = run_id
+
+    def on_llm_end(self, response, **kwargs) -> None:
+        """Record OpenRouter token and cost metadata."""
+        generations = response.generations
+        message = generations[0][0].message if generations and generations[0] else None
+        usage = dict(getattr(message, "response_metadata", {}).get("token_usage", {}))
+        usage.update(getattr(message, "usage_metadata", {}) or {})
+        if not usage and response.llm_output:
+            usage = dict(response.llm_output.get("token_usage", {}))
+        with backend() as client:
+            client.post(
+                "/api/model-usage",
+                json={
+                    "claim_id": self.claim_id,
+                    "run_id": self.run_id,
+                    "model": os.getenv("MODEL_NAME") or DEFAULT_MODEL,
+                    "input_tokens": usage.get(
+                        "input_tokens", usage.get("prompt_tokens", 0)
+                    ),
+                    "output_tokens": usage.get(
+                        "output_tokens", usage.get("completion_tokens", 0)
+                    ),
+                    "cost": usage.get("cost", 0),
+                    "seconds": 0,
+                },
+            ).raise_for_status()
 
 
 def run(
@@ -233,20 +275,29 @@ def run(
     return work_claim(claim_id, llm or model(), thread_id)
 
 
-def work_claim(claim_id: str, llm: BaseChatModel, thread_id: str | None = None) -> str:
+def work_claim(
+    claim_id: str,
+    llm: BaseChatModel,
+    thread_id: str | None = None,
+    run_id: str | None = None,
+    evaluation: bool = False,
+) -> str:
     """Run an isolated worker for a claim already moved into review."""
     thread_id = thread_id or claim_id
-    graph = build_claim_graph(llm)
-    callback = tracing_callback(claim_id, thread_id)
+    graph = build_claim_graph(llm, thread_id)
+    callback = tracing_callback(claim_id, thread_id, run_id)
     callbacks: list[BaseCallbackHandler] = (
         [cast(BaseCallbackHandler, callback)] if callback else []
     )
+    callbacks.append(UsageCallback(claim_id, run_id))
     config: RunnableConfig = {
         "configurable": {"thread_id": thread_id},
         "callbacks": callbacks,
         "metadata": {
             "langfuse_session_id": f"{claim_id}:{thread_id}",
             "langfuse_session_name": f"{claim_id} {thread_id}",
+            "langfuse_tags": [run_id] if run_id else [],
+            "undercover_evaluation": evaluation,
         }
         if callback
         else {},
@@ -254,16 +305,33 @@ def work_claim(claim_id: str, llm: BaseChatModel, thread_id: str | None = None) 
     with backend() as client:
         claim = client.get(f"/api/claims/{claim_id}").json()
     snapshot = graph.get_state(config)
+
+    def invoke_and_record(state: ClaimState | Command | None):
+        """Run one active graph interval and record its time, including failures."""
+        started = monotonic()
+        try:
+            return graph.invoke(state, config=config, durability="sync")
+        finally:
+            with backend() as client:
+                client.post(
+                    "/api/model-usage",
+                    json={
+                        "claim_id": claim_id,
+                        "run_id": run_id,
+                        "model": os.getenv("MODEL_NAME") or DEFAULT_MODEL,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cost": 0,
+                        "seconds": monotonic() - started,
+                    },
+                ).raise_for_status()
+
     if snapshot.values:
         if snapshot.interrupts:
             command = Command(resume={"handler": claim.get("signed_off_by", "Handler")})
         else:
             command = None
-        result = graph.invoke(
-            command,
-            config=config,
-            durability="sync",
-        )
+        result = invoke_and_record(command)
         return str(result.get("messages", [HumanMessage("Claim resumed.")])[-1].content)
     initial: ClaimState = {
         "messages": [
@@ -278,26 +346,26 @@ def work_claim(claim_id: str, llm: BaseChatModel, thread_id: str | None = None) 
         ],
         "claim_id": claim_id,
         "model_calls": 0,
+        "evaluation": evaluation,
     }
-    result = graph.invoke(
-        initial,
-        config=config,
-        durability="sync",
-    )
+    result = invoke_and_record(initial)
     if result.get("__interrupt__"):
         return "Waiting for handler sign-off."
+    if evaluation:
+        CHECKPOINTERS.delete(thread_id)
     return str(result["messages"][-1].content)
 
 
-def checkpointer():
+def checkpointer(thread_id: str):
     """Return a durable Postgres saver or an in-memory saver for local tests."""
-    return CHECKPOINTERS.get()
+    return CHECKPOINTERS.get(thread_id)
 
 
 class ClaimGraphBuilder:
     """Build and run the hand-written claim workflow graph."""
 
-    def __init__(self, llm: BaseChatModel) -> None:
+    def __init__(self, llm: BaseChatModel, thread_id: str) -> None:
+        self.thread_id = thread_id
         self.tools = [
             get_claim_context,
             search_reference,
@@ -358,6 +426,8 @@ class ClaimGraphBuilder:
 
     def route_decision(self, state: ClaimState) -> str:
         """Pause held approvals, pay other approvals, or finish the claim."""
+        if state.get("evaluation"):
+            return END
         if state.get("error"):
             return "agent" if state.get("model_calls", 0) < MAX_MODEL_CALLS else END
         with backend() as client:
@@ -402,195 +472,19 @@ class ClaimGraphBuilder:
         )
         builder.add_edge("approval", "pay")
         builder.add_edge("pay", END)
-        return builder.compile(checkpointer=checkpointer())
+        return builder.compile(checkpointer=checkpointer(self.thread_id))
 
 
-def build_claim_graph(llm: BaseChatModel):
+def build_claim_graph(llm: BaseChatModel, thread_id: str | None = None):
     """Build a checkpointer-backed claim workflow graph."""
-    return ClaimGraphBuilder(llm).build()
-
-
-def select_order(claim_ids: list[str], llm: BaseChatModel) -> list[str]:
-    """Ask the dispatcher to choose an order and validate its response."""
-    if len(claim_ids) < MIN_ORDERED_CLAIMS:
-        return claim_ids
-    dispatcher = create_agent(model=llm, tools=[], system_prompt=QUEUE_PROMPT)
-    response = dispatcher.invoke(
-        {"messages": [HumanMessage(content=f"Waiting claims: {json.dumps(claim_ids)}")]}
-    )
-    content = str(response["messages"][-1].content)
-    match = re.search(r"\[[^]]*\]", content)
-    if match is None:
-        return claim_ids
-    try:
-        proposed = json.loads(match.group())
-    except json.JSONDecodeError:
-        return claim_ids
-    ordered = [claim_id for claim_id in proposed if claim_id in claim_ids]
-    return ordered + [claim_id for claim_id in claim_ids if claim_id not in ordered]
-
-
-def _recovery_candidates(
-    claims: list[dict[str, Any]], old_run: dict[str, Any] | None
-) -> dict[str, dict[str, Any]]:
-    pending = {
-        claim["claim_id"]: claim for claim in claims if claim["status"] == "in_progress"
-    }
-    if old_run and old_run.get("status") == "in_progress":
-        by_id = {claim["claim_id"]: claim for claim in claims}
-        for item in old_run["items"]:
-            claim = by_id.get(item["claim_id"])
-            if (
-                item["status"] in ("to_do", "in_progress")
-                and claim
-                and claim["status"] in ("waiting", "in_progress")
-            ):
-                pending[item["claim_id"]] = claim
-    return pending
-
-
-def recover_stopped_work(llm: BaseChatModel) -> list[str]:
-    """Resume in-progress claim threads and finish a run left open by a restart."""
-    with backend() as client:
-        claims = client.get("/api/claims").json()
-        old_run = client.get("/api/runs/current").json()
-    pending = _recovery_candidates(claims, old_run)
-    recovered: list[str] = []
-    for claim_id, claim in pending.items():
-        if claim["status"] == "waiting":
-            with backend() as client:
-                client.post(f"/api/claims/{claim_id}/start").raise_for_status()
-        result = ""
-        for attempt in range(MAX_ATTEMPTS):
-            try:
-                with backend() as client:
-                    current = client.get(f"/api/claims/{claim_id}").json()
-                result = work_claim(claim_id, llm, current.get("thread_id", claim_id))
-                break
-            except Exception as error:
-                result = f"Failed: {type(error).__name__}"
-                with backend() as client:
-                    current = client.get(f"/api/claims/{claim_id}").json()
-                    if current.get("decision"):
-                        break
-                    client.post(
-                        f"/api/claims/{claim_id}/retry", json={"attempt": attempt + 1}
-                    )
-        with backend() as client:
-            current = client.get(f"/api/claims/{claim_id}").json()
-            if old_run and old_run.get("status") == "in_progress":
-                item = next(
-                    (
-                        entry
-                        for entry in old_run["items"]
-                        if entry["claim_id"] == claim_id
-                    ),
-                    None,
-                )
-                if item:
-                    status = (
-                        "handler"
-                        if current["status"] == "waiting_for_signoff"
-                        or current.get("attempts", 0) >= MAX_ATTEMPTS
-                        else "done"
-                        if current.get("decision")
-                        else "to_do"
-                    )
-                    client.post(
-                        f"/api/runs/{old_run['run_id']}/items/{claim_id}",
-                        json={"status": status},
-                    )
-        recovered.append(f"{claim_id}: {result or 'resumed'}")
-    if old_run and old_run.get("status") == "in_progress":
-        with backend() as client:
-            client.post(
-                f"/api/runs/{old_run['run_id']}/complete",
-                json={"message": "; ".join(recovered) or "Stopped run recovered."},
-            )
-    return recovered
-
-
-def run_queue(limit: int | None = None, llm: BaseChatModel | None = None) -> str:
-    """Plan and work a capped queue run, continuing after claim failures."""
-    chat = llm or model()
-    recovered = recover_stopped_work(chat)
-    with backend() as client:
-        claims = client.get("/api/claims").json()
-    eligible = [claim["claim_id"] for claim in claims if claim["status"] == "waiting"]
-    eligible = select_order(eligible, chat)
-    if limit is not None:
-        eligible = eligible[:limit]
-    with backend() as client:
-        run_record = client.post(
-            "/api/runs",
-            json={
-                "items": [
-                    {"claim_id": claim_id, "description": f"Review claim {claim_id}"}
-                    for claim_id in eligible
-                ]
-            },
-        ).json()
-    summaries: list[str] = []
-    for claim_id in list(eligible):
-        with backend() as client:
-            client.post(
-                f"/api/runs/{run_record['run_id']}/items/{claim_id}",
-                json={"status": "in_progress"},
-            )
-            client.post(f"/api/claims/{claim_id}/start").raise_for_status()
-        result = ""
-        for attempt in range(MAX_ATTEMPTS):
-            try:
-                with backend() as client:
-                    claim = client.get(f"/api/claims/{claim_id}").json()
-                result = work_claim(claim_id, chat, claim.get("thread_id", claim_id))
-                break
-            except (
-                Exception
-            ) as error:  # provider and tool failures must not stop the queue
-                result = f"Failed: {type(error).__name__}"
-                with backend() as client:
-                    claim = client.get(f"/api/claims/{claim_id}").json()
-                    if claim["decision"] is not None:
-                        break
-                    client.post(
-                        f"/api/claims/{claim_id}/retry", json={"attempt": attempt + 1}
-                    )
-        with backend() as client:
-            claim = client.get(f"/api/claims/{claim_id}").json()
-            status = (
-                "done"
-                if claim["decision"]
-                else "handler"
-                if claim.get("attempts", 0) >= MAX_ATTEMPTS
-                else "to_do"
-            )
-            client.post(
-                f"/api/runs/{run_record['run_id']}/items/{claim_id}",
-                json={"status": status},
-            )
-        decision = claim["decision"]
-        summary = (
-            f"{claim_id}: {decision['decision']} ${decision['payout']:.2f}"
-            if decision
-            else f"{claim_id}: {result or 'left for handler'}"
-        )
-        summaries.append(summary)
-    with backend() as client:
-        client.post(
-            f"/api/runs/{run_record['run_id']}/complete",
-            json={"message": "; ".join(summaries) or "No waiting claims."},
-        )
-    return "; ".join(recovered + summaries) or "No waiting claims."
+    return ClaimGraphBuilder(llm, thread_id or str(uuid.uuid4())).build()
 
 
 def main() -> None:
-    """Work a named claim or run the waiting queue with an optional cap."""
-    if len(sys.argv) > 1 and sys.argv[1] != "--limit":
-        print(run(sys.argv[1], str(uuid.uuid4())))
-        return
-    limit = int(sys.argv[2]) if len(sys.argv) == LIMIT_ARGUMENT_COUNT else None
-    print(run_queue(limit))
+    """Work one named claim from the command line."""
+    if len(sys.argv) != CLAIM_ARGUMENT_COUNT:
+        raise SystemExit("Usage: uv run -m agent CLM-1001")
+    print(run(sys.argv[1], str(uuid.uuid4())))
 
 
 if __name__ == "__main__":
