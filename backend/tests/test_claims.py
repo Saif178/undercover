@@ -172,6 +172,35 @@ def test_signoff_persists_when_agent_service_is_unavailable(monkeypatch):
     assert response.json()["signed_off_at"]
 
 
+def test_dispatch_handoffs_allow_remote_database_startup_time(monkeypatch):
+    calls = []
+
+    class Accepted:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {"run_id": "run-live", "status": "in_progress"}
+
+    def accept(url, **kwargs):
+        calls.append((url, kwargs))
+        return Accepted()
+
+    monkeypatch.setattr(main.httpx, "post", accept)
+    assert (
+        main.start_dispatch(main.DispatchStart(concurrency=3))["status"]
+        == "in_progress"
+    )
+    assert calls[-1][1]["timeout"] == 30
+    assert (
+        main.start_evaluation(
+            main.EvaluationStart(dataset="held_out", size="tiny", concurrency=5)
+        )["status"]
+        == "in_progress"
+    )
+    assert calls[-1][1]["timeout"] == 30
+
+
 def test_payment_limit_and_approved_amount():
     decide("CLM-1001", "approve", 1200)
     assert (
