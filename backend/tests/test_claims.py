@@ -4,20 +4,31 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 
 import httpx
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import QueuePool
 
-from backend import main
+from backend import auth, main
 from backend.database import create_database
 from backend.payout import Line, work_out_payout
 
 client = TestClient(main.app)
+get_handler = main.get_handler
+AUTH_HANDLER = {
+    "handler_id": "HND-01",
+    "name": "Dana Whitfield",
+    "email": "dana.whitfield@undercover.example",
+    "can_approve_over_limit": True,
+}
+MARCUS_EMAIL = "marcus.oyelaran@undercover.example"
 
 
 @pytest.fixture(autouse=True)
 def reset_data():
+    main.app.dependency_overrides[get_handler] = lambda: AUTH_HANDLER
     main.seed()
 
 
@@ -188,13 +199,14 @@ def test_dispatch_handoffs_allow_remote_database_startup_time(monkeypatch):
 
     monkeypatch.setattr(main.httpx, "post", accept)
     assert (
-        main.start_dispatch(main.DispatchStart(concurrency=3))["status"]
+        main.start_dispatch(main.DispatchStart(concurrency=3), AUTH_HANDLER)["status"]
         == "in_progress"
     )
     assert calls[-1][1]["timeout"] == 30
     assert (
         main.start_evaluation(
-            main.EvaluationStart(dataset="held_out", size="tiny", concurrency=5)
+            main.EvaluationStart(dataset="held_out", size="tiny", concurrency=5),
+            AUTH_HANDLER,
         )["status"]
         == "in_progress"
     )
@@ -219,7 +231,7 @@ def test_payment_limit_and_approved_amount():
     )
     payment = client.post("/api/claims/CLM-1001/pay", json={"amount": 1200})
     assert payment.json()["paid_amount"] == 1200
-    assert payment.json()["paid_by"] == "Dana"
+    assert payment.json()["paid_by"] == "Dana Whitfield"
     assert payment.json()["paid_at"]
     assert (
         client.post("/api/claims/CLM-1001/pay", json={"amount": 1200}).json()
@@ -241,6 +253,86 @@ def test_exact_limit_needs_no_signoff_and_nonapprovals_cannot_be_paid():
     assert (
         client.post("/api/claims/CLM-1002/pay", json={"amount": 0}).status_code == 409
     )
+
+
+def test_handler_authentication_and_over_limit_permission():
+    main.app.dependency_overrides.pop(get_handler)
+    assert client.get("/api/auth/me").status_code == 401
+    main.app.dependency_overrides[get_handler] = lambda: AUTH_HANDLER
+    decide("CLM-1001", "approve", 1200)
+    AUTH_HANDLER["can_approve_over_limit"] = False
+    response = client.post("/api/claims/CLM-1001/signoff")
+    AUTH_HANDLER["can_approve_over_limit"] = True
+    assert response.status_code == 403
+
+
+def test_supabase_token_signature_audience_and_handler_resolution(monkeypatch):
+    main.app.dependency_overrides.pop(get_handler)
+    monkeypatch.setenv("VITE_SUPABASE_URL", "https://auth.example")
+    private_key = ec.generate_private_key(ec.SECP256R1())
+
+    class PublicKeys:
+        def get_signing_key_from_jwt(self, token):
+            return type("SigningKey", (), {"key": private_key.public_key()})()
+
+    monkeypatch.setattr(auth, "_jwks_client", lambda _: PublicKeys())
+
+    def token(audience: str, email: str = AUTH_HANDLER["email"]) -> str:
+        return jwt.encode(
+            {"aud": audience, "email": email},
+            private_key,
+            algorithm="ES256",
+            headers={"kid": "test-key"},
+        )
+
+    valid = client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {token('authenticated')}"}
+    )
+    assert valid.status_code == 200
+    assert valid.json()["name"] == "Dana Whitfield"
+    marcus = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {token('authenticated', MARCUS_EMAIL)}"},
+    )
+    assert marcus.status_code == 200
+    assert marcus.json()["can_approve_over_limit"] is False
+    assert (
+        client.get(
+            "/api/auth/me", headers={"Authorization": f"Bearer {token('wrong')}"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            "/api/auth/me", headers={"Authorization": "Bearer invalid-token"}
+        ).status_code
+        == 401
+    )
+    assert client.post("/api/claims/CLM-1001/start").status_code == 200
+    assert client.post("/api/claims/CLM-1002/work").status_code == 401
+    assert client.post("/api/dispatch", json={"concurrency": 3}).status_code == 401
+    assert (
+        client.post(
+            "/api/evaluations/start",
+            json={"dataset": "queue", "size": "tiny", "concurrency": 3},
+        ).status_code
+        == 401
+    )
+    claim_decision = client.post(
+        "/api/claims/CLM-1001/decision",
+        json={
+            "decision": "approve",
+            "payout": 1200,
+            "reason": "Section 3 supports this claim. The receipts support the amount.",
+        },
+    )
+    assert claim_decision.status_code == 200
+    refused = client.post(
+        "/api/claims/CLM-1001/signoff",
+        headers={"Authorization": f"Bearer {token('authenticated', MARCUS_EMAIL)}"},
+    )
+    assert refused.status_code == 403
+    main.app.dependency_overrides[get_handler] = lambda: AUTH_HANDLER
     assert (
         client.post(
             "/api/claims/CLM-1002/decision",

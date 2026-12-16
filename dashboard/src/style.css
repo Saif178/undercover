@@ -21,6 +21,30 @@ button {
   margin: auto;
   padding: 32px;
 }
+.sign-in {
+  width: min(100%, 420px);
+  margin: 8vh auto;
+}
+.sign-in form,
+.sign-in label {
+  display: grid;
+  gap: 12px;
+}
+.sign-in form {
+  margin-top: 24px;
+}
+.sign-in input {
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  border-radius: 10px;
+  font: inherit;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
 .top,
 .section-head {
   display: flex;

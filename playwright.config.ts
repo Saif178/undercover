@@ -17,7 +17,7 @@ export default defineConfig({
       reuseExistingServer: true,
     },
     {
-      command: "npx vite dashboard --port 5173 --strictPort",
+      command: "node scripts/start_e2e_dashboard.mjs",
       url: "http://localhost:5173",
       reuseExistingServer: true,
     },

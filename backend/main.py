@@ -8,13 +8,14 @@ import uuid
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent.main import CLAIM_PROMPT
+from backend.auth import verify_supabase_token
 from backend.database import create_database
 from backend.payout import Benefit, Line, work_out_payout
 
@@ -86,6 +87,19 @@ def seed(reset: bool = True) -> None:
         "id TEXT NOT NULL, "
         "payload TEXT NOT NULL, PRIMARY KEY (dataset, id))"
     )
+    DB.execute(
+        "CREATE TABLE IF NOT EXISTS handlers (email TEXT PRIMARY KEY, "
+        "payload TEXT NOT NULL)"
+    )
+    handlers = json.loads(
+        (ROOT / "data" / "handlers.json").read_text(encoding="utf-8-sig")
+    )
+    for handler in handlers:
+        DB.execute(
+            "INSERT INTO handlers VALUES (?, ?) ON CONFLICT(email) DO UPDATE "
+            "SET payload = excluded.payload",
+            (handler["email"], json.dumps(handler)),
+        )
     if reset:
         RUNS.clear()
         DB.execute("DELETE FROM claims")
@@ -214,10 +228,6 @@ class Amount(BaseModel):
     amount: float = Field(ge=0)
 
 
-class SignOff(BaseModel):
-    handler: str = Field(min_length=1)
-
-
 class PayoutRequest(BaseModel):
     policy_id: str
     benefit: Benefit
@@ -263,10 +273,26 @@ app = FastAPI(title="UnderCover")
 seed(reset=False)
 
 
+def get_handler(email: Annotated[str, Depends(verify_supabase_token)]) -> dict:
+    """Resolve a verified Supabase email to a seeded UnderCover handler."""
+    row = DB.execute(
+        "SELECT payload FROM handlers WHERE email = ?", (email,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(403, "Your account is not an UnderCover handler")
+    return json.loads(row["payload"])
+
+
 @app.get("/api/health", operation_id="health")
 def health() -> dict[str, str]:
     """Check that the backend is running."""
     return {"status": "ok"}
+
+
+@app.get("/api/auth/me", operation_id="get_signed_in_handler")
+def signed_in_handler(handler: Annotated[dict, Depends(get_handler)]) -> dict:
+    """Read the signed-in handler's profile and permissions."""
+    return handler
 
 
 @app.get("/api/claims", operation_id="list_claims")
@@ -326,7 +352,11 @@ def start_claim(claim_id: str) -> dict:
 
 
 @app.post("/api/claims/{claim_id}/work", operation_id="work_claim")
-def work_claim(claim_id: str, background_tasks: BackgroundTasks) -> dict:
+def work_claim(
+    claim_id: str,
+    background_tasks: BackgroundTasks,
+    handler: Annotated[dict, Depends(get_handler)],
+) -> dict:
     """Start an agent run for a waiting claim."""
     begin_review(claim_id)
     background_tasks.add_task(notify_agent_work, claim_id)
@@ -389,7 +419,11 @@ def record_decision(claim_id: str, decision: Decision) -> dict:
 
 
 @app.post("/api/claims/{claim_id}/signoff", operation_id="sign_off_claim")
-def sign_off(claim_id: str, entry: SignOff, background_tasks: BackgroundTasks) -> dict:
+def sign_off(
+    claim_id: str,
+    background_tasks: BackgroundTasks,
+    handler: Annotated[dict, Depends(get_handler)],
+) -> dict:
     """Record handler sign-off for an approved claim."""
     with CLAIM_LOCK:
         claim = get_claim(claim_id)
@@ -399,13 +433,18 @@ def sign_off(claim_id: str, entry: SignOff, background_tasks: BackgroundTasks) -
             return claim
         if claim["status"] != "waiting_for_signoff":
             raise HTTPException(409, "Claim does not need sign-off")
+        if (
+            claim["decision"]["payout"] > COMPANY["payout_approval_limit"]
+            and not handler["can_approve_over_limit"]
+        ):
+            raise HTTPException(403, "Only a senior handler can sign off this payout")
         claim["signed_off"] = True
-        claim["signed_off_by"] = entry.handler
+        claim["signed_off_by"] = handler["name"]
         claim["signed_off_at"] = datetime.now(UTC).isoformat()
         claim["status"] = "in_progress"
-        claim["activity"].append(f"Signed off by {entry.handler}.")
+        claim["activity"].append(f"Signed off by {handler['name']}.")
         save(claim)
-        background_tasks.add_task(notify_agent_resume, claim_id, entry.handler)
+        background_tasks.add_task(notify_agent_resume, claim_id, handler["name"])
         return claim
 
 
@@ -423,7 +462,10 @@ def notify_agent_resume(claim_id: str, handler: str) -> None:
 
 
 @app.post("/api/claims/{claim_id}/pay", operation_id="pay_claim")
-def pay_claim(claim_id: str, amount: Amount) -> dict:
+def pay_claim(
+    claim_id: str,
+    amount: Amount,
+) -> dict:
     """Record a claim payment after eligibility checks."""
     with CLAIM_LOCK:
         claim = get_claim(claim_id)
@@ -491,7 +533,9 @@ def record_model_usage(usage: ModelUsage) -> dict[str, str]:
 
 
 @app.post("/api/dispatch", operation_id="start_dispatch")
-def start_dispatch(request: DispatchStart) -> dict:
+def start_dispatch(
+    request: DispatchStart, handler: Annotated[dict, Depends(get_handler)]
+) -> dict:
     """Ask the agent service to create and start a queue dispatch."""
     url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
     try:
@@ -512,7 +556,9 @@ def start_dispatch(request: DispatchStart) -> dict:
 
 
 @app.post("/api/evaluations/start", operation_id="start_evaluation")
-def start_evaluation(request: EvaluationStart) -> dict:
+def start_evaluation(
+    request: EvaluationStart, handler: Annotated[dict, Depends(get_handler)]
+) -> dict:
     """Ask the agent service to start an isolated evaluation."""
     url = os.getenv("UNDERCOVER_AGENT", "http://127.0.0.1:8002")
     try:

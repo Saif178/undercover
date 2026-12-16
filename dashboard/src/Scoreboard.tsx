@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { apiRequest as request } from "./auth";
 
 interface Evaluation {
   run_id: string;
@@ -25,21 +26,6 @@ interface Evaluation {
     accuracy: boolean;
     mistake_cost: number;
   }[];
-}
-
-async function request<T>(
-  path: string,
-  init?: { method?: "POST"; body?: string },
-): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: { "Content-Type": "application/json" },
-  });
-  if (!response.ok) {
-    const body = (await response.json()) as { detail?: string };
-    throw new Error(body.detail ?? "Request failed");
-  }
-  return (await response.json()) as T;
 }
 
 const money = (amount: number) =>

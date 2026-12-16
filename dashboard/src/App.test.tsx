@@ -10,6 +10,34 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 
+const authState = vi.hoisted(() => ({
+  session: null as { access_token: string } | null,
+  signInError: false,
+}));
+
+vi.mock("@supabase/supabase-js", () => ({
+  createClient: () => ({
+    auth: {
+      getSession: () =>
+        Promise.resolve({ data: { session: authState.session } }),
+      onAuthStateChange: () => ({
+        data: { subscription: { unsubscribe: () => undefined } },
+      }),
+      signInWithPassword: () => {
+        if (!authState.signInError)
+          authState.session = { access_token: "test-token" };
+        return Promise.resolve({
+          error: authState.signInError ? new Error("Denied") : null,
+        });
+      },
+      signOut: () => {
+        authState.session = null;
+        return Promise.resolve({ error: null });
+      },
+    },
+  }),
+}));
+
 const claim = (status = "waiting") => ({
   claim_id: "CLM-1001",
   summary: "Delayed flight",
@@ -64,9 +92,78 @@ function pathOf(input: RequestInfo | URL): string {
 }
 
 afterEach(() => {
+  authState.session = { access_token: "test-token" };
+  authState.signInError = false;
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("requires handler credentials and signs in through Supabase", async () => {
+  authState.session = null;
+  authState.signInError = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const path = pathOf(input);
+      let value: unknown = {};
+      if (path === "/api/auth/me") {
+        value = {
+          handler_id: "HND-01",
+          name: "Dana Whitfield",
+          can_approve_over_limit: true,
+        };
+      }
+      if (path === "/api/claims") value = [];
+      if (path === "/api/runs/current") value = null;
+      if (path === "/api/instructions") value = { claim_instructions: "" };
+      return Promise.resolve(new Response(JSON.stringify(value)));
+    }),
+  );
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText("Email address"), {
+    target: { value: "dana.whitfield@undercover.example" },
+  });
+  fireEvent.change(screen.getByLabelText("Password"), {
+    target: { value: "test-password" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Sign-in failed",
+  );
+  authState.signInError = false;
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(await screen.findByText("Signed in as Dana Whitfield")).toBeDefined();
+  expect(screen.queryByText(/sign up/i)).toBeNull();
+});
+
+it("explains why a handler cannot sign off an over-limit payout", async () => {
+  const held = claim("waiting_for_signoff");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const path = pathOf(input);
+      let value: unknown = held;
+      if (path === "/api/auth/me") {
+        value = {
+          handler_id: "HND-02",
+          name: "Marcus Oyelaran",
+          can_approve_over_limit: false,
+        };
+      }
+      if (path === "/api/claims") value = [held];
+      if (path === "/api/instructions")
+        value = { claim_instructions: "Instructions." };
+      if (path === "/api/runs/current") value = null;
+      return Promise.resolve(new Response(JSON.stringify(value)));
+    }),
+  );
+  render(<App />);
+  fireEvent.click(await screen.findByText("Delayed flight"));
+  expect(
+    await screen.findByText("Only a senior handler can sign off this payout."),
+  ).toBeDefined();
+  expect(screen.queryByRole("button", { name: "Sign off" })).toBeNull();
 });
 
 it("renders queue, claim details, all queue states, activity and read-only instructions", async () => {
@@ -84,6 +181,8 @@ it("renders queue, claim details, all queue states, activity and read-only instr
     vi.fn((input: RequestInfo | URL) => {
       const path = pathOf(input);
       let value: unknown = records[0];
+      if (path === "/api/auth/me")
+        value = { name: "Dana Whitfield", can_approve_over_limit: true };
       if (path === "/api/claims") value = records;
       if (path === "/api/instructions")
         value = {
@@ -155,6 +254,8 @@ it("starts an agent review through the work API", async () => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const path = pathOf(input);
     let value: unknown = claim();
+    if (path === "/api/auth/me")
+      value = { name: "Dana Whitfield", can_approve_over_limit: true };
     if (path === "/api/claims") value = [claim()];
     if (path === "/api/instructions")
       value = {
@@ -182,6 +283,8 @@ it("exposes sign-off and payment only for an eligible approval", async () => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const path = pathOf(input);
     let value: unknown = signoff;
+    if (path === "/api/auth/me")
+      value = { name: "Dana Whitfield", can_approve_over_limit: true };
     if (path === "/api/claims") value = [signoff];
     if (path === "/api/instructions")
       value = {
@@ -209,6 +312,8 @@ it("refreshes the active run while the queue is open", async () => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const path = pathOf(input);
     let value: unknown = [claim()];
+    if (path === "/api/auth/me")
+      value = { name: "Dana Whitfield", can_approve_over_limit: true };
     if (path === "/api/instructions")
       value = { queue_instructions: "Queue.", claim_instructions: "Claim." };
     if (path === "/api/runs/current")
@@ -243,6 +348,8 @@ it("starts a dispatch with the selected concurrency", async () => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const path = pathOf(input);
     let value: unknown = null;
+    if (path === "/api/auth/me")
+      value = { name: "Dana Whitfield", can_approve_over_limit: true };
     if (path === "/api/claims") value = [claim()];
     if (path === "/api/instructions") {
       value = {
@@ -302,6 +409,8 @@ it("starts and reviews an evaluation on the Scoreboard", async () => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const path = pathOf(input);
     let value: unknown = null;
+    if (path === "/api/auth/me")
+      value = { name: "Dana Whitfield", can_approve_over_limit: true };
     if (path === "/api/claims") value = [claim()];
     if (path === "/api/claims/CLM-COPY-1")
       value = { ...claim("decided"), evaluation_id: "eval-1" };

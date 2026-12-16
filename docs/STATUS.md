@@ -6,6 +6,8 @@ The UnderCover Agent uses `openai/gpt-6-luna` with low reasoning effort by defau
 
 The dispatcher retries model rate limits and timeouts from the last saved claim step; an exhausted claim stays in progress for a later dispatch. Other failures get one fresh attempt in the same dispatch, with a second failure left for a handler. The dashboard starts one dispatch or evaluation at a time, shows item status, run summaries and cost/time, and provides a Scoreboard for full and `tiny` evaluations on either labelled set. Evaluation claims cannot be signed off, and held approvals count as finished evaluation results. Real payments are not made.
 
+Handlers sign in with Supabase Auth. The backend verifies each access token against the project's public JWKS and resolves the handler from the seeded handler records. Handler-triggered work, dispatches, evaluations and payout sign-off require a valid handler session; service operations used by the claim agent remain open. Dana Whitfield can sign off over-limit approvals. Marcus Oyelaran and Priya Raman cannot. Sign-off records the authenticated handler's name. Automated browser checks use a local Auth stand-in and do not call Supabase.
+
 ## Run the platform on Windows
 
 1. Put `OPENROUTER_API_KEY` in `.env`. For durable state, add the Supabase session-pooler `DATABASE_URL`. For tracing, add `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_BASE_URL`.

@@ -9,9 +9,11 @@ const money = (amount: number) =>
 export function ClaimDetailView({
   selected,
   act,
+  canApproveOverLimit,
 }: Readonly<{
   selected: Detail;
   act: (operation: string, body?: object) => Promise<void>;
+  canApproveOverLimit: boolean;
 }>) {
   return (
     <article className="panel claim-detail">
@@ -75,7 +77,11 @@ export function ClaimDetailView({
           <p>{selected.decision.reason}</p>
         </div>
       )}
-      <ClaimActions selected={selected} act={act} />
+      <ClaimActions
+        selected={selected}
+        act={act}
+        canApproveOverLimit={canApproveOverLimit}
+      />
     </article>
   );
 }
@@ -83,9 +89,11 @@ export function ClaimDetailView({
 function ClaimActions({
   selected,
   act,
+  canApproveOverLimit,
 }: Readonly<{
   selected: Detail;
   act: (operation: string, body?: object) => Promise<void>;
+  canApproveOverLimit: boolean;
 }>) {
   if (selected.evaluation_id) {
     return (
@@ -105,15 +113,18 @@ function ClaimActions({
           Start agent review
         </button>
       )}
-      {selected.status === "waiting_for_signoff" && (
+      {selected.status === "waiting_for_signoff" && canApproveOverLimit && (
         <button
           className="secondary"
           onClick={() => {
-            void act("signoff", { handler: "Claims handler" });
+            void act("signoff");
           }}
         >
           Sign off
         </button>
+      )}
+      {selected.status === "waiting_for_signoff" && !canApproveOverLimit && (
+        <p>Only a senior handler can sign off this payout.</p>
       )}
       {selected.decision?.decision === "approve" &&
         selected.paid_amount === null &&

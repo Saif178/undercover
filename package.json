@@ -19,6 +19,7 @@
     "e2e": "playwright test"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0"
   },

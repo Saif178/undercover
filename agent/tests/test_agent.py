@@ -259,7 +259,7 @@ def test_graph_pays_under_limit_and_resumes_signed_off_claim_once(monkeypatch):
     main.work_claim("CLM-1002", high, "held-claim-thread")
     resumed = client.get("/api/claims/CLM-1002").json()
     assert resumed["paid_amount"] == 1200
-    assert resumed["paid_by"] == "Dana"
+    assert resumed["paid_by"] == "Dana Whitfield"
     assert resumed["paid_at"]
 
 

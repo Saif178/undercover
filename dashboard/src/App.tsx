@@ -1,5 +1,7 @@
 ﻿import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { Scoreboard } from "./Scoreboard";
+import { apiRequest as request, supabase, type Handler } from "./auth";
+import type { SyntheticEvent } from "react";
 import { ClaimDetailView } from "./ClaimDetailView";
 import "./style.css";
 
@@ -57,21 +59,6 @@ interface Run {
   items: { claim_id: string; description: string; status: string }[];
 }
 
-async function request<T>(
-  path: string,
-  init?: { method?: "POST"; body?: string },
-): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: { "Content-Type": "application/json" },
-  });
-  if (!response.ok) {
-    const body = (await response.json()) as { detail?: string };
-    throw new Error(body.detail ?? "Request failed");
-  }
-  return (await response.json()) as T;
-}
-
 const money = (amount: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     amount,
@@ -83,6 +70,8 @@ export function App() {
   const [instructions, setInstructions] = useState({ claim: "" });
   const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState("");
+  const [handler, setHandler] = useState<Handler | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [page, setPage] = useState<"claims" | "scoreboard">("claims");
   const loadQueue = async (): Promise<void> => {
     setClaims(await request<Claim[]>("/api/claims"));
@@ -95,7 +84,29 @@ export function App() {
     setRun(await request<Run | null>("/api/runs/current"));
   };
 
-  useInitialize(setClaims, setInstructions, setRun, setError);
+  useEffect(() => {
+    let active = true;
+    void supabase.auth.getSession().then(async ({ data }) => {
+      if (data.session) {
+        try {
+          const profile = await request<Handler>("/api/auth/me");
+          if (active) setHandler(profile);
+        } catch {
+          await supabase.auth.signOut();
+        }
+      }
+      if (active) setAuthReady(true);
+    });
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!session) setHandler(null);
+    });
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
+  }, []);
+
+  useInitialize(setClaims, setInstructions, setRun, setError, handler !== null);
 
   const selectedId = selected?.claim_id;
   useLiveUpdates(setClaims, setRun, selectedId, setSelected);
@@ -133,21 +144,41 @@ export function App() {
     }
   };
 
+  if (!authReady) {
+    return (
+      <main className="shell">
+        <p>Checking sign-in…</p>
+      </main>
+    );
+  }
+  if (!handler) {
+    return <SignIn onSignedIn={setHandler} />;
+  }
+
   return (
     <main className="shell">
       <header className="top">
         <div>
           <p className="eyebrow">UNDERCOVER TRAVEL INSURANCE</p>
           <h1>Claims desk</h1>
+          <p>Signed in as {handler.name}</p>
         </div>
-        <button
-          className="pilot"
-          onClick={() => {
-            setPage(page === "claims" ? "scoreboard" : "claims");
-          }}
-        >
-          {page === "claims" ? "Scoreboard" : "Claims"}
-        </button>
+        <div className="header-actions">
+          <button
+            className="pilot"
+            onClick={() => {
+              setPage(page === "claims" ? "scoreboard" : "claims");
+            }}
+          >
+            {page === "claims" ? "Scoreboard" : "Claims"}
+          </button>
+          <button
+            className="secondary"
+            onClick={() => void supabase.auth.signOut()}
+          >
+            Sign out
+          </button>
+        </div>
       </header>
       {error && (
         <p role="alert" className="error">
@@ -199,7 +230,11 @@ export function App() {
           </section>
           <section className="detail-column">
             {selected ? (
-              <ClaimDetailView selected={selected} act={act} />
+              <ClaimDetailView
+                selected={selected}
+                act={act}
+                canApproveOverLimit={handler.can_approve_over_limit}
+              />
             ) : (
               <div className="panel empty">
                 <p className="eyebrow">CLAIM DETAILS</p>
@@ -226,8 +261,10 @@ function useInitialize(
   setInstructions: Dispatch<SetStateAction<{ claim: string }>>,
   setRun: Dispatch<SetStateAction<Run | null>>,
   setError: Dispatch<SetStateAction<string>>,
+  enabled: boolean,
 ) {
   useEffect(() => {
+    if (!enabled) return;
     void (async () => {
       try {
         const [queue, data, currentRun] = await Promise.all([
@@ -242,7 +279,79 @@ function useInitialize(
         setError("Could not connect to the claims service.");
       }
     })();
-  }, [setClaims, setError, setInstructions, setRun]);
+  }, [enabled, setClaims, setError, setInstructions, setRun]);
+}
+
+function SignIn({
+  onSignedIn,
+}: Readonly<{ onSignedIn: (handler: Handler) => void }>) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (event: SyntheticEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setBusy(true);
+    setMessage("");
+    const { error: signInError } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    });
+    if (signInError) {
+      setMessage(`Sign-in failed: ${signInError.message}`);
+      setBusy(false);
+      return;
+    }
+    try {
+      onSignedIn(await request<Handler>("/api/auth/me"));
+    } catch {
+      await supabase.auth.signOut();
+      setMessage("This account is not set up as an UnderCover handler.");
+    }
+    setBusy(false);
+  };
+  return (
+    <main className="shell">
+      <section className="panel sign-in">
+        <p className="eyebrow">UNDERCOVER TRAVEL INSURANCE</p>
+        <h1>Handler sign-in</h1>
+        <form onSubmit={(event) => void submit(event)}>
+          <label>
+            Email address
+            <input
+              type="email"
+              autoComplete="username"
+              required
+              value={email}
+              onChange={(event) => {
+                setEmail(event.target.value);
+              }}
+            />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(event) => {
+                setPassword(event.target.value);
+              }}
+            />
+          </label>
+          {message && (
+            <p role="alert" className="error">
+              {message}
+            </p>
+          )}
+          <button type="submit" disabled={busy}>
+            {busy ? "Signing in…" : "Sign in"}
+          </button>
+        </form>
+      </section>
+    </main>
+  );
 }
 
 function useLiveUpdates(

@@ -42,6 +42,37 @@ interface E2EClaim {
   policy_wording: string;
 }
 
+async function signIn(page: import("@playwright/test").Page): Promise<void> {
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Handler sign-in" }),
+  ).toBeVisible();
+  await expect(page.getByText(/sign up/i)).toHaveCount(0);
+  await page
+    .getByLabel("Email address")
+    .fill("dana.whitfield@undercover.example");
+  await page.getByLabel("Password").fill("test-password");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("Signed in as Dana Whitfield")).toBeVisible();
+}
+
+async function authHeaders(
+  request: import("@playwright/test").APIRequestContext,
+) {
+  const response = await request.post(
+    "http://127.0.0.1:8003/auth/v1/token?grant_type=password",
+    {
+      headers: { apikey: "e2e-publishable-key" },
+      data: {
+        email: "dana.whitfield@undercover.example",
+        password: "test-password",
+      },
+    },
+  );
+  const session = (await response.json()) as { access_token: string };
+  return { Authorization: `Bearer ${session.access_token}` };
+}
+
 test("handler reviews a claim and signs off and pays the approved amount", async ({
   page,
 }) => {
@@ -94,6 +125,14 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     const method = route.request().method();
+    if (url.pathname === "/api/auth/me")
+      return route.fulfill({
+        json: {
+          handler_id: "HND-01",
+          name: "Dana Whitfield",
+          can_approve_over_limit: true,
+        },
+      });
     if (url.pathname === "/api/claims" && method === "GET")
       return route.fulfill({ json: [claim] });
     if (url.pathname === "/api/instructions")
@@ -145,7 +184,7 @@ test("handler reviews a claim and signs off and pays the approved amount", async
     return route.fulfill({ status: 404, json: { detail: "Not found" } });
   });
 
-  await page.goto("/");
+  await signIn(page);
   await expect(
     page.getByRole("heading", { name: "Claims desk" }),
   ).toBeVisible();
@@ -186,6 +225,10 @@ test("handler reviews a claim and signs off and pays the approved amount", async
   await expect(
     page.getByLabel("Claims queue").getByText("decided"),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Handler sign-in" }),
+  ).toBeVisible();
 });
 
 test("a dashboard sign-off reaches the agent stand-in and records payment", async ({
@@ -193,7 +236,8 @@ test("a dashboard sign-off reaches the agent stand-in and records payment", asyn
   request,
 }) => {
   const base = "http://127.0.0.1:8000/api/claims/CLM-1001";
-  await request.post(`${base}/start`);
+  const headers = await authHeaders(request);
+  await request.post(`${base}/start`, { headers });
   const decision = await request.post(`${base}/decision`, {
     data: {
       decision: "approve",
@@ -204,10 +248,10 @@ test("a dashboard sign-off reaches the agent stand-in and records payment", asyn
   });
   expect(decision.ok()).toBeTruthy();
 
-  await page.goto("/");
+  await signIn(page);
   await page.getByRole("button", { name: /CLM-1001/ }).click();
   await page.getByRole("button", { name: "Sign off" }).click();
-  await expect(page.getByText(/Paid \$1,200.00 by Claims handler/)).toBeVisible(
+  await expect(page.getByText(/Paid \$1,200.00 by Dana Whitfield/)).toBeVisible(
     {
       timeout: 5000,
     },
@@ -215,7 +259,7 @@ test("a dashboard sign-off reaches the agent stand-in and records payment", asyn
   const claim = (await (await request.get(base)).json()) as E2EClaim;
   expect(claim.signed_off).toBe(true);
   expect(claim.paid_amount).toBe(1200);
-  expect(claim.paid_by).toBe("Claims handler");
+  expect(claim.paid_by).toBe("Dana Whitfield");
   expect(claim.paid_at).toBeTruthy();
 });
 
@@ -223,7 +267,7 @@ test("dispatch and evaluation choices reach the agent service stand-in", async (
   page,
   request,
 }) => {
-  await page.goto("/");
+  await signIn(page);
   await page.getByLabel("Claim agents at once").fill("2");
   const dispatchResponse = page.waitForResponse((response) =>
     response.url().endsWith("/api/dispatch"),
@@ -262,6 +306,7 @@ test("Scoreboard shows an evaluation played out through the backend API", async 
   request,
 }) => {
   const api = "http://127.0.0.1:8000/api";
+  const headers = await authHeaders(request);
   const queueResponseBefore = await request.get(`${api}/claims`);
   const queueBefore = (await queueResponseBefore.json()) as unknown[];
   const created = await request.post(`${api}/evaluations/create`, {
@@ -287,7 +332,7 @@ test("Scoreboard shows an evaluation played out through the backend API", async 
     )?.handler;
     expect(expected).toBeDefined();
     if (!expected) throw new Error(`Missing handler result for ${claimId}`);
-    await request.post(`${api}/claims/${claimId}/start`);
+    await request.post(`${api}/claims/${claimId}/start`, { headers });
     const decision = await request.post(`${api}/claims/${claimId}/decision`, {
       data: {
         decision: expected.decision,
@@ -305,7 +350,7 @@ test("Scoreboard shows an evaluation played out through the backend API", async 
   const queueAfter = (await queueResponseAfter.json()) as unknown[];
   expect(queueAfter).toHaveLength(queueBefore.length);
 
-  await page.goto("/");
+  await signIn(page);
   await page.getByRole("button", { name: "Scoreboard" }).click();
   await page
     .getByRole("button", { name: /queue · tiny · N=3 · complete/ })
