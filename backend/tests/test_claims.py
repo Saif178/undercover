@@ -968,6 +968,16 @@ def test_improver_context_exposes_queue_labels_but_only_held_out_scores():
 
     queue_run = completed_evaluation("queue")
     held_out_run = completed_evaluation("held_out")
+    tiny_result = main.create_evaluation_for_configuration(
+        main.EvaluationStart(dataset="held_out", size="tiny", concurrency=1),
+        main.current_configuration(),
+    )
+    tiny_run = main.get_run(tiny_result["run_id"])
+    assert tiny_run is not None
+    tiny_run.update(status="complete", size="tiny", round_id=round_id)
+    main.save_run(tiny_run)
+    versions = client.get("/api/configuration").json()["versions"]
+    assert len(versions[0]["held_out_scores"]) == 1
     context = main.read_improvement_context(round_id)
 
     assert context["evaluation_set"]

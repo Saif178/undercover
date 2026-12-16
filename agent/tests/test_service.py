@@ -174,6 +174,93 @@ def test_improvement_service_starts_and_releases_the_shared_run_lock(monkeypatch
     assert service.RUN_ACTIVE["value"] is False
 
 
+def test_paused_round_allows_dispatch_and_evaluation_between_reviews(monkeypatch):
+    service.RUN_ACTIVE["value"] = False
+    service.RUN_KIND["value"] = ""
+    paused_round = {"status": "working"}
+    threads = []
+    dispatches = []
+
+    class BackgroundThread:
+        def __init__(self, target, args, daemon):
+            self.target = target
+            self.args = args
+            self.daemon = daemon
+
+        def start(self):
+            threads.append((self.target, self.args))
+
+    class EvaluationResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"run_id": "evaluation-1", "claim_ids": ["copy-1"]}
+
+    class BackendClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def post(self, _path, json=None):
+            assert json == {
+                "dataset": "held_out",
+                "size": "tiny",
+                "concurrency": 2,
+            }
+            return EvaluationResponse()
+
+    monkeypatch.setattr(service.threading, "Thread", BackgroundThread)
+    monkeypatch.setattr(service.httpx, "Client", BackendClient)
+    monkeypatch.setattr(
+        service.improver,
+        "run_round",
+        lambda _round_id: paused_round.update(status="awaiting_approval"),
+    )
+    client = TestClient(service.app)
+    assert (
+        client.post("/improvements/start", json={"round_id": "round-pause"}).status_code
+        == 200
+    )
+    target, args = threads.pop()
+    target(*args)
+    assert paused_round["status"] == "awaiting_approval"
+    assert service.RUN_ACTIVE["value"] is False
+
+    monkeypatch.setattr(service.dispatcher, "new_run", lambda _concurrency: "run-1")
+    monkeypatch.setattr(
+        service.dispatcher,
+        "dispatch",
+        lambda *args, **kwargs: dispatches.append((args, kwargs)),
+    )
+    assert client.post("/dispatch", json={"concurrency": 2}).status_code == 200
+    target, args = threads.pop()
+    target(*args)
+    assert dispatches == [(("run-1", 2), {})]
+    assert paused_round["status"] == "awaiting_approval"
+
+    assert (
+        client.post(
+            "/evaluations",
+            json={"dataset": "held_out", "size": "tiny", "concurrency": 2},
+        ).status_code
+        == 200
+    )
+    target, args = threads.pop()
+    target(*args)
+    assert dispatches[-1] == (
+        ("evaluation-1", 2, ["copy-1"]),
+        {"evaluation": True},
+    )
+    assert paused_round["status"] == "awaiting_approval"
+    assert service.RUN_ACTIVE["value"] is False
+
+
 def test_improvement_service_rejects_conflicts_and_records_failed_round(monkeypatch):
     service.RUN_ACTIVE["value"] = True
     service.RUN_KIND["value"] = "evaluation"

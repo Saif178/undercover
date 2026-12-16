@@ -158,7 +158,7 @@ def test_verdict_averages_measures_and_keeps_only_noise_beating_change(monkeypat
     assert result["held_out_after"]["grade"] == 2.0
 
 
-def test_verdict_rolls_back_missing_grade_and_tolerated_regression(monkeypatch):
+def test_verdict_rolls_back_missing_grade(monkeypatch):
     backend = StubBackend()
     monkeypatch.setattr(improver, "ImproverBackend", lambda _round_id: backend)
     no_grade = {"decision_accuracy": 0.9, "grade": None}
@@ -167,6 +167,29 @@ def test_verdict_rolls_back_missing_grade_and_tolerated_regression(monkeypatch):
         {"evaluation": {}, "held_out": [no_grade, no_grade]},
     )
     assert result["kept"] is False
+
+
+def test_verdict_checks_objective_floors_noise_and_tolerances(monkeypatch):
+    backend = StubBackend()
+    monkeypatch.setattr(improver, "ImproverBackend", lambda _round_id: backend)
+
+    def verdict(accuracy: float, grade: float, cost: float, seconds: float) -> bool:
+        candidate = {
+            "decision_accuracy": accuracy,
+            "grade": grade,
+            "model_cost_per_claim": cost,
+            "time_per_claim": seconds,
+        }
+        result = improver._verdict(
+            backend.record,
+            {"evaluation": {}, "held_out": [candidate, candidate]},
+        )
+        return result["kept"]
+
+    assert verdict(0.7, 1.7, 0.024, 2.4) is True
+    assert verdict(0.64, 2.0, 0.02, 2.0) is False
+    assert verdict(0.7, 1.6, 0.02, 2.0) is False
+    assert verdict(0.7, 1.7, 0.02, 2.6) is False
 
     baseline = backend.baseline
     degraded = {
